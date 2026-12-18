@@ -1,2 +1,5 @@
 deno.lock
 dist
+.venv/
+tools/out/
+__pycache__/
