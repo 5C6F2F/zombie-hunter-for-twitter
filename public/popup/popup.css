@@ -67,6 +67,24 @@ html #purge #zombies #no-zombies {
   font-size: large;
   margin: 0;
 }
+html #purge #zombies #clear-zombies {
+  display: none;
+  justify-content: flex-end;
+  margin-bottom: 6px;
+}
+html #purge #zombies #clear-zombies #clear-zombies-button {
+  font-size: 13px;
+  padding: 4px 10px;
+  border: solid 1px rgb(200, 200, 200);
+  border-radius: 9999px;
+  background: none;
+  cursor: pointer;
+  transition: background-color 0.3s;
+}
+html #purge #zombies #clear-zombies #clear-zombies-button:hover, html #purge #zombies #clear-zombies #clear-zombies-button.confirming {
+  background-color: #fcdcde;
+  transition: background-color 0.3s;
+}
 html #purge #zombies .zombie {
   border-top: solid 1px rgb(200, 200, 200);
   border-bottom: solid 1px rgb(200, 200, 200);

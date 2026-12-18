@@ -1,7 +1,12 @@
 import { ZombiesMap } from "../lib/zombiesMap.ts";
 import { fetchZombiesFromStorage } from "../storage/zombieStorage.ts";
-import { noZombiesId, zombieListId } from "./consts.ts";
-import { hide, setZombiesNum, showBlock } from "./eventListeners/lib.ts";
+import { clearZombiesId, noZombiesId, zombieListId } from "./consts.ts";
+import {
+  hide,
+  setZombiesNum,
+  showBlock,
+  showFlex,
+} from "./eventListeners/lib.ts";
 
 /** ストレージの内容で一覧を描き直す。ストレージが変わるたびに呼ぶ */
 export async function renderZombies(): Promise<void> {
@@ -9,7 +14,8 @@ export async function renderZombies(): Promise<void> {
 
   const list = document.getElementById(zombieListId);
   const noZombies = document.getElementById(noZombiesId);
-  if (!list || !noZombies) {
+  const clearZombies = document.getElementById(clearZombiesId);
+  if (!list || !noZombies || !clearZombies) {
     return;
   }
 
@@ -18,7 +24,9 @@ export async function renderZombies(): Promise<void> {
 
   if (zombies.length === 0) {
     showBlock(noZombies);
+    hide(clearZombies);
   } else {
     hide(noZombies);
+    showFlex(clearZombies);
   }
 }
