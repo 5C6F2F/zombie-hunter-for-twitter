@@ -24,6 +24,9 @@ export const zombiesElementId = "zombies";
 // ゾンビの数が0のときにのみ表示
 export const noZombiesId = "no-zombies";
 
+// ゾンビの一覧を入れる要素
+export const zombieListId = "zombie-list";
+
 // 個々のゾンビ
 export const zombieClassName = "zombie";
 
@@ -67,6 +70,3 @@ export const importCompletedId = "import-completed";
 export const importFailedId = "import-failed";
 
 // ----- TypeScript -----
-
-// インポート成功時の再読み込みまでの待機時間
-export const importSucceededReloadWaitTime = 5000;

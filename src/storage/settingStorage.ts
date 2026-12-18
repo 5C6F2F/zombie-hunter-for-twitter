@@ -5,7 +5,7 @@ export async function fetchSettingsFromStorage(): Promise<ColorMode> {
   const settings = await chrome.storage.local.get(
     colorModeSettingKeyForStorage,
   );
-  const value = settings[colorModeSettingKeyForStorage];
+  const value: unknown = settings[colorModeSettingKeyForStorage];
 
   return parseColorModeFromStorage(value);
 }
@@ -16,7 +16,7 @@ export async function saveSettingsToStorage(value: string) {
   });
 }
 
-function parseColorModeFromStorage(value: string): ColorMode {
+function parseColorModeFromStorage(value: unknown): ColorMode {
   if (value === "light") {
     return ColorMode.Light;
   } else if (value === "dark-blue-and-black") {

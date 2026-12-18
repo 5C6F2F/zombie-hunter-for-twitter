@@ -77,14 +77,21 @@ html #purge #zombies .zombie {
 }
 html #purge #zombies .zombie .tweet-content {
   flex-grow: 1;
+  min-width: 0;
   padding: 6px;
 }
 html #purge #zombies .zombie .tweet-content .zombie-profile {
   display: flex;
+  flex-wrap: wrap;
   justify-self: flex-start;
-  gap: 10px;
+  column-gap: 10px;
   padding-left: 3px;
   padding-bottom: 3px;
+}
+html #purge #zombies .zombie .tweet-content .zombie-profile .zombie-name,
+html #purge #zombies .zombie .tweet-content .zombie-profile .zombie-id {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 html #purge #zombies .zombie .tweet-content .tweet-text {
   border-top: dashed 1px rgb(200, 200, 200);
@@ -94,6 +101,7 @@ html #purge #zombies .zombie .tweet-content .tweet-text {
 html #purge #zombies .zombie .options {
   margin-top: 5px;
   display: flex;
+  flex-shrink: 0;
   transform: translateY(-2px);
 }
 html #purge #zombies .zombie .options > * {

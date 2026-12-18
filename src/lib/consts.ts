@@ -14,3 +14,7 @@ export const ellipsisMark = "...";
 
 // 全員を処理
 export const allPurgeParam = "all-purge";
+
+// 一括通報の開始ページ
+// twitter.com からのリダイレクトでパラメーターが落ちないよう x.com を直接開く
+export const allPurgeStartURL = `https://x.com/home?${allPurgeParam}=true`;

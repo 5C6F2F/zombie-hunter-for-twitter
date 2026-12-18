@@ -1,5 +1,7 @@
 import { importCompletedId, importFailedId } from "../consts.ts";
 
+const importFailedMessage = "インポートに失敗しました。";
+
 export function hideImportResultMessages() {
   const importCompleted = document.getElementById(importCompletedId);
   const importFailed = document.getElementById(importFailedId);
@@ -22,12 +24,13 @@ export function showCompleteMessage() {
   importCompleted.style.display = "block";
 }
 
-export function showFailMessage() {
+export function showFailMessage(reason: string) {
   const importFailed = document.getElementById(importFailedId);
 
   if (!importFailed) {
     return;
   }
 
+  importFailed.textContent = `${importFailedMessage}${reason}`;
   importFailed.style.display = "block";
 }

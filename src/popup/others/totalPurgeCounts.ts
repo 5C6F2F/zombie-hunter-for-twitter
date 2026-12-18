@@ -1,19 +1,10 @@
-import {
-  fetchTotalPurgeCounts,
-  saveTotalPurgeCounts,
-} from "../../storage/purgeCountStorage.ts";
+import { fetchTotalPurgeCounts } from "../../storage/purgeCountStorage.ts";
 import { totalPurgeCountsId } from "../consts.ts";
 
-export async function plusOneToTotalPurgeCounts() {
-  const newCounts = await fetchTotalPurgeCounts() + 1;
-
-  await saveTotalPurgeCounts(newCounts);
-  updateTotalCountInPopup(newCounts);
-}
-
-function updateTotalCountInPopup(newCounts: number) {
+export async function renderTotalPurgeCounts() {
   const totalPurgeCountsElement = document.getElementById(totalPurgeCountsId);
   if (totalPurgeCountsElement) {
-    totalPurgeCountsElement.textContent = newCounts.toString();
+    totalPurgeCountsElement.textContent = (await fetchTotalPurgeCounts())
+      .toLocaleString();
   }
 }

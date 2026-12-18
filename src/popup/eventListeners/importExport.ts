@@ -1,14 +1,16 @@
-import { sleep } from "../../lib/lib.ts";
 import { ZombiesMap } from "../../lib/zombiesMap.ts";
-import { saveZombiesToStorage } from "../../storage/zombieStorage.ts";
-import { exportButtonId, exportFileName, importButtonId, importSucceededReloadWaitTime } from "../consts.ts";
+import {
+  fetchZombiesFromStorage,
+  saveZombiesToStorage,
+} from "../../storage/zombieStorage.ts";
+import { exportButtonId, exportFileName, importButtonId } from "../consts.ts";
 import {
   hideImportResultMessages,
   showCompleteMessage as showImportCompletedMessage,
   showFailMessage as showImportFailedMessage,
 } from "../others/importResultMessage.ts";
 
-export function importExportListener(zombies: ZombiesMap) {
+export function importExportListener() {
   const importButton = document.getElementById(importButtonId);
   const exportButton = document.getElementById(exportButtonId);
 
@@ -16,49 +18,53 @@ export function importExportListener(zombies: ZombiesMap) {
     return;
   }
 
-  importButton.addEventListener(
-    "change",
-    (event) => importAction(event, zombies),
-  );
-
-  exportButton.addEventListener("click", () => exportAction(zombies));
+  importButton.addEventListener("change", importAction);
+  exportButton.addEventListener("click", exportAction);
 }
 
-function importAction(event: Event, zombies: ZombiesMap) {
-  const file = (event.target as HTMLInputElement).files?.[0];
+function importAction(event: Event) {
+  const input = event.target;
+  const file = input instanceof HTMLInputElement ? input.files?.[0] : undefined;
 
   if (!file) {
     return;
   }
 
   const reader = new FileReader();
-  reader.onload = async (event) => {
-    const content = event.target?.result;
-
-    if (typeof content != "string") {
-      showImportFailedMessage();
-      return;
-    }
-
-    const success = zombies.importData(content);
-
-    if (!success) {
-      showImportFailedMessage();
-      return;
-    }
-
+  reader.onload = async () => {
+    const content = reader.result;
     hideImportResultMessages();
-    showImportCompletedMessage();
 
+    if (typeof content !== "string") {
+      showImportFailedMessage("ファイルを読み込めませんでした");
+      return;
+    }
+
+    // ポップアップを開いた後の変更を上書きしないよう、最新の内容に追加する
+    const zombies = new ZombiesMap(await fetchZombiesFromStorage());
+    const error = zombies.importData(content);
+
+    if (error !== null) {
+      showImportFailedMessage(error);
+      return;
+    }
+
+    // 一覧はストレージの変更を受けて描き直される
     await saveZombiesToStorage(zombies.values());
-    await sleep(importSucceededReloadWaitTime);
-    location.reload();
+    showImportCompletedMessage();
+  };
+
+  reader.onerror = () => {
+    showImportFailedMessage(
+      `ファイルを読み込めませんでした: ${reader.error?.message ?? ""}`,
+    );
   };
 
   reader.readAsText(file);
 }
 
-function exportAction(zombies: ZombiesMap) {
+async function exportAction() {
+  const zombies = new ZombiesMap(await fetchZombiesFromStorage());
   const dataStr = zombies.getExportData();
   const blob = new Blob([dataStr], { type: "application/json" });
   const url = URL.createObjectURL(blob);

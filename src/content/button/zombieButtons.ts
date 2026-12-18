@@ -1,58 +1,77 @@
 import { sleep } from "../../lib/lib.ts";
 import { ColorMode, Settings } from "../../lib/settings.ts";
-import { getUserFromTweet, getUserInfo } from "../../lib/user.ts";
 import { ZombiesMap } from "../../lib/zombiesMap.ts";
 import { saveZombiesToStorage } from "../../storage/zombieStorage.ts";
 import {
-  blockButtonSelector,
-  confirmBlockButtonSelector,
-  dropDownSelector,
-  followingKeyWord,
   hideButtonClassName,
-  iconPath,
-  menuButtonSelector,
+  iconResourcePath,
   removeMaskStyle,
-  tweetSelector,
-  zombieTweetSelector,
 } from "../consts.ts";
 import { hideZombies } from "../hideZombies.ts";
-import { click, querySelectorLoop } from "../lib.ts";
-import { block } from "./block.ts";
+import { click, waitFor } from "../lib.ts";
+import {
+  closeMenu,
+  findBlockMenuItem,
+  findConfirmButton,
+  isFollowingInOpenMenu,
+  openPostMenu,
+  setBlockStateFromMenu,
+} from "../menu.ts";
+import { describeBlockError } from "../purge/errors.ts";
+import { showNotification } from "../notification.ts";
+import {
+  findMenuButton,
+  findPosts,
+  getPostAuthor,
+  getUserFromPost,
+  isLegacyMenuButton,
+} from "../post.ts";
+import { showUserPosts } from "../restore/restoreUser.ts";
+
+const iconPath = chrome.runtime.getURL(iconResourcePath);
 
 export function addZombieButtons(zombies: ZombiesMap, settings: Settings) {
-  const tweets = document.querySelectorAll(tweetSelector);
-
-  for (const tweet of tweets) {
-    if (tweet.getElementsByClassName(hideButtonClassName).length > 0) {
+  for (const post of findPosts()) {
+    if (post.getElementsByClassName(hideButtonClassName).length > 0) {
       continue;
     }
 
-    const hideButtonDom = tweet.querySelector(menuButtonSelector)
-      ?.parentElement;
-
-    if (!hideButtonDom) {
+    const menuButton = findMenuButton(post);
+    // おすすめユーザー等、ポストではないものには付けない
+    if (!menuButton?.parentElement || !getPostAuthor(post)?.url) {
       continue;
     }
 
-    // hideButtonがabsoluteなので親のhideButtonDomはrelativeに。
-    hideButtonDom.style.position = "relative";
+    const hideButton = createButton(zombies, post, settings);
 
-    const hideButton = createButton(zombies, tweet, settings);
-
-    hideButtonDom.prepend(hideButton);
+    if (isLegacyMenuButton(menuButton)) {
+      // hideButtonがabsoluteなので親のhideButtonDomはrelativeに。
+      const hideButtonDom = menuButton.parentElement;
+      hideButtonDom.style.position = "relative";
+      hideButtonDom.prepend(createLegacyContainer(hideButton));
+    } else {
+      // 新UIはメニューボタンと同じ横並びの中に置く
+      setInlineStyle(hideButton);
+      menuButton.before(hideButton);
+    }
   }
 }
 
 function createButton(
   zombies: ZombiesMap,
-  tweet: Element,
+  post: HTMLElement,
   settings: Settings,
-): HTMLDivElement {
+): HTMLImageElement {
   const hideButton = document.createElement("img");
+  hideButton.src = iconPath;
+  hideButton.className = hideButtonClassName;
+  hideButton.title = "非表示";
+  setEventListener(hideButton, zombies, post, settings);
+  return hideButton;
+}
 
-  setAttribute(hideButton);
-  setStyle(hideButton);
-  setEventListener(hideButton, zombies, tweet, settings);
+function createLegacyContainer(hideButton: HTMLImageElement): HTMLDivElement {
+  setLegacyStyle(hideButton);
 
   const container = document.createElement("div");
   container.style.display = "flex";
@@ -67,13 +86,7 @@ function createButton(
   return container;
 }
 
-function setAttribute(button: HTMLImageElement) {
-  button.src = iconPath;
-  button.className = hideButtonClassName;
-  button.title = "非表示";
-}
-
-function setStyle(button: HTMLImageElement) {
+function setLegacyStyle(button: HTMLImageElement) {
   button.style.transform = "translateY(-2px)";
   button.style.borderRadius = "16px";
   button.style.height = "29px";
@@ -86,10 +99,21 @@ function setStyle(button: HTMLImageElement) {
   button.style.top = "-6px";
 }
 
+function setInlineStyle(button: HTMLImageElement) {
+  button.style.display = "block";
+  button.style.flexShrink = "0";
+  button.style.boxSizing = "content-box";
+  button.style.height = "24px";
+  button.style.padding = "4px";
+  button.style.borderRadius = "9999px";
+  button.style.cursor = "pointer";
+  button.style.opacity = "0.60";
+}
+
 function setEventListener(
   button: HTMLImageElement,
   zombies: ZombiesMap,
-  tweet: Element,
+  post: HTMLElement,
   settings: Settings,
 ) {
   button.addEventListener("mouseover", () => {
@@ -107,98 +131,85 @@ function setEventListener(
 
   button.addEventListener("click", async (event) => {
     event.preventDefault();
-
-    const zombie = getUserFromTweet(tweet);
-
-    if (!zombie) {
-      return;
-    }
-
-    // フォロー中の人をブロックするとzombiesに追加する前にリロードされてしまうので、
-    // 事前に追加したうえでキャンセルした際に削除する。
-    zombies.add(zombie);
-    await saveZombiesToStorage(zombies.values());
-
-    const menuButton = await querySelectorLoop(tweet, menuButtonSelector);
-    if (!menuButton.isSuccess) {
-      return;
-    }
-    click(menuButton.value);
-
-    // フォロー中のユーザーかつ、ブロックをキャンセルした場合、
-    // 誤クリックだと判定しリストから削除、ツイートを再表示。
-    if ((await isFollowingUser()) && (await cancelToBlockFollowingUser())) {
-      zombies.remove(zombie.id);
-      await saveZombiesToStorage(zombies.values());
-      restoreFollowingUserTweet(zombie.id);
-
-      // メニューが残るのでもう一度メニューボタンを押して消す。
-      click(menuButton.value);
-      return;
-    }
-
-    // ブロック確認画面とその周りのマスクを非表示
-    // jsで削除すると間に合わず、画面が点滅するので追加のスタイルを適用する。
-    // block関数内で実行しても良いが、まれにスタイル適用が遅れるためここで実行している
-    const styleElement = hideConfirmBlockElements();
-    styleElement.innerHTML = removeMaskStyle;
-    document.head.appendChild(styleElement);
-
-    await block(menuButton.value);
-
-    if (styleElement) {
-      // ブロック確認ダイアログとマスクのスタイルは元に戻しておく。
-      styleElement.remove();
-    }
-
-    hideZombies(zombies);
+    event.stopPropagation();
+    await hideAndBlock(zombies, post);
   });
 }
 
-function hideConfirmBlockElements(): HTMLStyleElement {
-  const styleElement = document.createElement("style");
-  styleElement.innerHTML = removeMaskStyle;
-  document.head.appendChild(styleElement);
-  return styleElement;
-}
+async function hideAndBlock(zombies: ZombiesMap, post: HTMLElement) {
+  const zombie = getUserFromPost(post);
 
-async function isFollowingUser() {
-  const dropDown = await querySelectorLoop(document, dropDownSelector);
-  if (!dropDown.isSuccess) {
+  if (!zombie) {
+    showNotification("ポストの情報を取得できませんでした", "error");
     return;
   }
-  return dropDown.value.textContent?.includes(followingKeyWord);
+
+  // フォロー中の人をブロックするとzombiesに追加する前にリロードされてしまうので、
+  // 事前に追加したうえでキャンセルした際に削除する。
+  zombies.add(zombie);
+  await saveZombiesToStorage(zombies.values());
+
+  const opened = await openPostMenu(post);
+  if (!opened.isSuccess) {
+    showNotification(
+      `リストに追加しましたが、ブロックできませんでした: ${
+        describeBlockError(opened.error)
+      }`,
+      "error",
+    );
+    hideZombies(zombies);
+    return;
+  }
+
+  // フォロー中のユーザーかつ、ブロックをキャンセルした場合、
+  // 誤クリックだと判定しリストから削除、ツイートを再表示。
+  if (isFollowingInOpenMenu() && (await cancelToBlockFollowingUser())) {
+    zombies.remove(zombie.id);
+    await saveZombiesToStorage(zombies.values());
+    showUserPosts(zombie.id);
+    await closeMenu(opened.value);
+    return;
+  }
+
+  // ブロック確認画面とその周りのマスクを非表示（旧UI）
+  // jsで削除すると間に合わず、画面が点滅するので追加のスタイルを適用する。
+  const styleElement = document.createElement("style");
+  styleElement.textContent = removeMaskStyle;
+  document.head.appendChild(styleElement);
+
+  const result = await setBlockStateFromMenu(opened.value, "blocked");
+
+  // ブロック確認ダイアログとマスクのスタイルは元に戻しておく。
+  styleElement.remove();
+
+  if (!result.isSuccess) {
+    showNotification(
+      `リストに追加しましたが、ブロックできませんでした: ${
+        describeBlockError(result.error)
+      }`,
+      "error",
+    );
+  }
+
+  hideZombies(zombies);
 }
 
+/** フォロー中の人はブロックの確認画面を出し、ユーザー自身に選んでもらう */
 async function cancelToBlockFollowingUser(): Promise<boolean> {
-  const blockButton = await querySelectorLoop(document, blockButtonSelector);
-  if (!blockButton.isSuccess) {
+  const blockItem = await waitFor(findBlockMenuItem, 1000);
+  if (!blockItem || blockItem.state === "blocked") {
     return false;
   }
-  click(blockButton.value);
+  click(blockItem.element);
 
-  // ブロックボタンを押したら返る前にリロードされてしまう。
-  // ブロックボタンが消えたらキャンセルしたとしてtrueを返す。
-  while (true) {
+  // ブロックを確定したら返る前にリロードされてしまう。
+  // 確認画面が出て、それが消えたらキャンセルしたとしてtrueを返す。
+  const shown = await waitFor(() => findConfirmButton("notBlocked"), 2000);
+  if (!shown) {
+    return false;
+  }
+  while (findConfirmButton("notBlocked")) {
     await sleep(50);
-
-    if (!document.querySelector(confirmBlockButtonSelector)) {
-      return true;
-    }
   }
-}
-
-function restoreFollowingUserTweet(restoreId: string) {
-  const tweets = document.querySelectorAll(tweetSelector);
-
-  for (const tweet of tweets) {
-    const [_, id] = getUserInfo(tweet);
-    if (id === restoreId) {
-      const zombieTweet = tweet.closest(zombieTweetSelector);
-
-      if (zombieTweet) {
-        (zombieTweet as HTMLElement).style.display = "block";
-      }
-    }
-  }
+  return true;
 }

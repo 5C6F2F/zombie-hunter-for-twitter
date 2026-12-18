@@ -1,23 +1,19 @@
 import { ellipsisMark, zombieViewParam } from "./consts.ts";
+import { parseWebURL, withParam } from "./lib.ts";
 import { User } from "./user.ts";
 
-export class Zombie extends User {
-  toHTML(): HTMLElement {
-    const element = document.createElement("div");
-    element.className = "zombie";
-
-    // 取得するときに余計な改行と空白がついてくるため、this.idの前後に改行を入れない
-    element.innerHTML = `
+// ポストの内容（名前・本文・URL）は入れず、後から textContent / href で入れる
+const zombieTemplate = `
       <div class="tweet-content">
         <div class="zombie-profile">
-          <div class="zombie-name">${this.name}</div>
-          <div class="zombie-id">${this.id}</div>
+          <div class="zombie-name"></div>
+          <div class="zombie-id"></div>
         </div>
-        <div class="tweet-text">${this.trimmedText}</div>
+        <div class="tweet-text"></div>
       </div>
       <div class="options">
         <div class="tweet-url-wrapper buttons" title="表示">
-          <a href="${this.url}" class="tweet-url">
+          <a class="tweet-url">
             <!-- アイコンは https://kotonohaworks.com/free-icons/gaibu-link/ 「線画の外部リンク」を使用させていただきました。 -->
             <?xml version="1.0" encoding="UTF-8" standalone="no"?>
             <!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
@@ -93,6 +89,32 @@ export class Zombie extends User {
         </div>
       </div>`;
 
+function setText(root: Element, selector: string, text: string) {
+  const element = root.querySelector(selector);
+  if (element) {
+    element.textContent = text;
+  }
+}
+
+export class Zombie extends User {
+  toHTML(): HTMLElement {
+    const element = document.createElement("div");
+    element.className = "zombie";
+    element.dataset.zombieId = this.id;
+
+    element.innerHTML = zombieTemplate;
+
+    // 名前・本文はポストの内容そのものなので、HTML として解釈させないよう textContent で入れる
+    setText(element, ".zombie-name", this.name);
+    setText(element, ".zombie-id", this.id);
+    setText(element, ".tweet-text", this.trimmedText);
+
+    const url = parseWebURL(this.url);
+    const link = element.querySelector<HTMLAnchorElement>(".tweet-url");
+    if (url && link) {
+      link.href = url.toString();
+    }
+
     return element;
   }
 
@@ -105,9 +127,8 @@ export class Zombie extends User {
     }
   }
 
-  get noHideURL(): string {
-    const url = new URL(this.url);
-    url.searchParams.append(zombieViewParam, this.id);
-    return url.toString();
+  /** 非表示にせずにポストを開く URL。URL が http(s) でなければ null */
+  get noHideURL(): string | null {
+    return withParam(this.url, zombieViewParam, this.id);
   }
 }

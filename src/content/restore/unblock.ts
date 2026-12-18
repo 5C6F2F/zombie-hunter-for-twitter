@@ -1,41 +1,24 @@
-import {
-  blockButtonSelector,
-  confirmBlockButtonSelector,
-  menuButtonSelector,
-} from "../consts.ts";
-import { click, getUserTweet, querySelectorLoop } from "../lib.ts";
+import { failure, Result, success } from "../../lib/result.ts";
+import { BlockError, setBlockState } from "../menu.ts";
+import { FindPostError, waitForUserPost } from "../target.ts";
 
-export async function unblock(id: string) {
-  const zombieTweet = await getUserTweet(id);
+export type UnblockError = FindPostError | { readonly kind: BlockError };
 
-  // タイムラインが表示された後に取得しているので
-  // ツイートが削除されたりアカウントが凍結・削除・ID変更等されたりしている場合のみreturnされるはず
-  if (!zombieTweet.isSuccess) {
-    return;
+/**
+ * 対象のポストのメニューからブロックを解除する。
+ * ブロックしていなければ何もしない（以前はブロック／解除を区別せずに押していたため、逆にブロックしてしまうことがあった）。
+ */
+export async function unblock(
+  id: string,
+): Promise<Result<"Unblocked" | "NotBlocked", UnblockError>> {
+  const post = await waitForUserPost(id, 15000);
+  if (!post.isSuccess) {
+    return post;
   }
 
-  const menuButton = await querySelectorLoop(
-    zombieTweet.value,
-    menuButtonSelector,
-  );
-  if (!menuButton.isSuccess) {
-    return;
+  const result = await setBlockState(post.value, "notBlocked");
+  if (!result.isSuccess) {
+    return failure({ kind: result.error });
   }
-  click(menuButton.value);
-
-  // ブロックのボタンとブロック解除のボタンのセレクタは完全に一緒
-  const unBlockButton = await querySelectorLoop(document, blockButtonSelector);
-  if (!unBlockButton.isSuccess) {
-    return;
-  }
-  click(unBlockButton.value);
-
-  const confirmBlockButton = await querySelectorLoop(
-    document,
-    confirmBlockButtonSelector,
-  );
-  if (!confirmBlockButton.isSuccess) {
-    return;
-  }
-  click(confirmBlockButton.value);
+  return success(result.value === "changed" ? "Unblocked" : "NotBlocked");
 }
