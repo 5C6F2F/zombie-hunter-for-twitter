@@ -1,18 +1,14 @@
 import { ZombiesMap } from "../lib/zombiesMap.ts";
-import { tweetSelector, zombieTweetSelector } from "./consts.ts";
-import { getUserInfo } from "../lib/user.ts";
+import { findPosts, getPostCell, getPostUserId } from "./post.ts";
 
 export function hideZombies(zombies: ZombiesMap) {
-  const tweets = document.querySelectorAll(tweetSelector);
-
-  for (const tweet of tweets) {
-    const [_, id] = getUserInfo(tweet);
+  for (const post of findPosts()) {
+    const id = getPostUserId(post);
 
     if (id && zombies.has(id)) {
-      const zombieTweet = tweet.closest(zombieTweetSelector);
-
-      if (zombieTweet) {
-        (zombieTweet as HTMLElement).style.display = "none";
+      const cell = getPostCell(post);
+      if (cell.style.display !== "none") {
+        cell.style.display = "none";
       }
     }
   }

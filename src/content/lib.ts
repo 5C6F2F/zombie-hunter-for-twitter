@@ -1,9 +1,6 @@
-import { failure, Result, success } from "../lib/result.ts";
 import { sleep } from "../lib/lib.ts";
-import { getUserInfo } from "../lib/user.ts";
-import { tweetSelector } from "./consts.ts";
 
-export function click(element: Element) {
+export function click(element: Element): void {
   const clickEvent = new MouseEvent("click", {
     bubbles: true,
     cancelable: true,
@@ -12,47 +9,88 @@ export function click(element: Element) {
   element.dispatchEvent(clickEvent);
 }
 
-export type DOMError = "ElementNotFound" | "Timeout";
-export async function getUserTweet(
-  id: string,
-  retry = 0,
-): Promise<Result<Element, DOMError>> {
-  if (retry >= 10) {
-    return failure("Timeout");
-  }
-
-  const tweets = document.querySelectorAll(tweetSelector);
-  let zombieTweet: Element | undefined;
-
-  for (const tweet of tweets) {
-    const [_, tweetId] = getUserInfo(tweet);
-
-    if (tweetId && tweetId === id) {
-      zombieTweet = tweet;
-      break;
-    }
-  }
-
-  if (!zombieTweet) {
-    await sleep(200);
-    return getUserTweet(id, retry + 1);
-  }
-  return success(zombieTweet);
+export function pressEscape(target: Element | Document = document): void {
+  target.dispatchEvent(
+    new KeyboardEvent("keydown", {
+      key: "Escape",
+      code: "Escape",
+      bubbles: true,
+      cancelable: true,
+    }),
+  );
 }
 
-export async function querySelectorLoop(
-  parentElement: ParentNode | Document,
-  selector: string,
-  maxRetries = 20,
-): Promise<Result<Element, DOMError>> {
-  let count = 0;
-  while (count < maxRetries) {
-    const element = parentElement.querySelector(selector);
-    if (element) {
-      return success(element);
+/** find() が値を返すまで待つ。timeoutMs を過ぎたら null */
+export async function waitFor<T>(
+  find: () => T | null | undefined,
+  timeoutMs: number,
+  intervalMs = 50,
+): Promise<T | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const found = find();
+    if (found !== null && found !== undefined) {
+      return found;
     }
-    await sleep(50);
-    count++;
+    if (Date.now() >= deadline) {
+      return null;
+    }
+    await sleep(intervalMs);
   }
-  return failure("Timeout");
+}
+
+export const waitForElement = <T extends Element = HTMLElement>(
+  parent: ParentNode,
+  selector: string,
+  timeoutMs = 1000,
+): Promise<T | null> =>
+  waitFor(() => parent.querySelector<T>(selector), timeoutMs);
+
+export const normalizedText = (element: Element): string =>
+  (element.textContent ?? "").replace(/\s+/g, " ").trim();
+
+export const isDisabled = (button: Element): boolean =>
+  button.hasAttribute("disabled") ||
+  button.getAttribute("aria-disabled") === "true";
+
+/** 表示中（display:none などで隠れていない）か */
+export const isShown = (element: Element): boolean =>
+  element.getClientRects().length > 0;
+
+function dispatchPointer(element: Element, type: string): void {
+  const init = {
+    bubbles: true,
+    cancelable: true,
+    view: window,
+    button: 0,
+    buttons: type.endsWith("down") ? 1 : 0,
+  };
+  element.dispatchEvent(
+    type.startsWith("pointer")
+      ? new PointerEvent(type, {
+        ...init,
+        pointerType: "mouse",
+        isPrimary: true,
+      })
+      : new MouseEvent(type, init),
+  );
+}
+
+/**
+ * メニューなどを開くボタンを押す。
+ * 旧UIは click で、新UI（Base UI）は mousedown で開く可能性があるため、押し下げで開いたら click は送らない。
+ */
+export async function press(
+  element: Element,
+  isOpened: () => boolean,
+): Promise<void> {
+  dispatchPointer(element, "pointerdown");
+  dispatchPointer(element, "mousedown");
+  await sleep(100);
+  if (isOpened()) {
+    return;
+  }
+  dispatchPointer(element, "pointerup");
+  dispatchPointer(element, "mouseup");
+  click(element);
 }

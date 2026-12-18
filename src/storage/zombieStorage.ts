@@ -1,12 +1,11 @@
-import { noName, zombiesKeyForStorage } from "./consts.ts";
+import { noName, separator, zombiesKeyForStorage } from "./consts.ts";
 import { Zombie } from "../lib/zombie.ts";
-import { separator } from "./consts.ts";
 
 export async function fetchZombiesFromStorage(): Promise<Zombie[]> {
   const result = await chrome.storage.local.get(zombiesKeyForStorage);
-  const value = result[zombiesKeyForStorage];
+  const value: unknown = result[zombiesKeyForStorage];
 
-  if (!value) {
+  if (typeof value !== "string" || value.length === 0) {
     return [];
   }
 
@@ -14,54 +13,54 @@ export async function fetchZombiesFromStorage(): Promise<Zombie[]> {
 }
 
 export async function saveZombiesToStorage(
-  zombies: IterableIterator<Zombie>,
+  zombies: Iterable<Zombie>,
 ): Promise<void> {
+  await chrome.storage.local.set({
+    [zombiesKeyForStorage]: serializeZombies(zombies),
+  });
+}
+
+/**
+ * 1人だけリストから外す。
+ * 他のタブで追加された分を上書きしないよう、保存の直前に読み直す。
+ */
+export async function removeZombieFromStorage(id: string): Promise<void> {
+  const zombies = await fetchZombiesFromStorage();
+  const lowerId = id.toLowerCase();
+  await saveZombiesToStorage(
+    zombies.filter((zombie) => zombie.id.toLowerCase() !== lowerId),
+  );
+}
+
+export function serializeZombies(zombies: Iterable<Zombie>): string {
   let result = "";
   for (const zombie of zombies) {
     // 名前が記号のみの場合、name.lengthは0になる
-    let name = zombie.name;
-    if (name.length === 0) {
-      name = noName;
-    } else if (name === noName) {
-      name = "";
-    }
+    const name = zombie.name.length === 0 ? noName : zombie.name;
 
     // ツイート本文の中に区切り文字と同じ文字列が含まれている場合、それを空文字列に変換
-    let text = zombie.text;
-    while (text.includes(separator)) {
-      text = text.replace(separator, "");
-    }
+    const text = zombie.text.replaceAll(separator, "");
 
     result +=
       `${zombie.id}${separator}${name}${separator}${text}${separator}${zombie.url}${separator}`;
   }
-
-  await chrome.storage.local.set({
-    [zombiesKeyForStorage]: result,
-  });
+  return result;
 }
 
-function parseStorageValue(value: string): Zombie[] {
-  let zombieElements: string[] = [];
+export function parseStorageValue(value: string): Zombie[] {
+  const elements = value.split(separator);
   const parsedZombies: Zombie[] = [];
 
-  for (const elem of value.split(separator)) {
-    zombieElements.push(elem);
-
-    if (zombieElements.length < 4) {
-      continue;
+  for (let i = 0; i + 4 <= elements.length; i += 4) {
+    const [id, name, text, url] = elements.slice(i, i + 4);
+    if (
+      id === undefined || name === undefined || text === undefined ||
+      url === undefined
+    ) {
+      break;
     }
-
-    parsedZombies.push(
-      new Zombie(
-        zombieElements[0],
-        zombieElements[1],
-        zombieElements[2],
-        zombieElements[3],
-      ),
-    );
-
-    zombieElements = [];
+    // 保存時に空の名前を noName にしているので戻す
+    parsedZombies.push(new Zombie(id, name === noName ? "" : name, text, url));
   }
   return parsedZombies;
 }

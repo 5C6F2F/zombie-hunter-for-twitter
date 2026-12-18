@@ -30,6 +30,8 @@
 
      右: そのツイートのみを通報します。
 
+   + 「一覧を空にする」ボタンを2回続けて押すと、一覧を空にします。ブロックは解除しません。
+
 ※通報中にタブやポップアップを閉じても構いません。
 
 ※ブラウザの仕様上、通報作業中のタブを開いていないと処理が進まないようなので、別ウィンドウで動かすことをおすすめします。
@@ -44,6 +46,29 @@
 
 + 500人~を一度に通報した際、自動的にログアウトされることがあります。
     ログインすればいつも通り使えます。
+
+## 開発
+
+```sh
+deno task build   # dist/ に出力。dist/ を「パッケージ化されていない拡張機能」として読み込む
+```
+
+X は 2026年11月から作り直した Web 版（新UI）へ順次移行しており、新UIには `data-testid` がありません。
+`src/content/consts.ts` と `src/content/post.ts` で旧UI・新UIの両方に対応しています。
+
+### 検証（`tools/`）
+
+Playwright を使います（`uv venv .venv && uv pip install --python .venv/bin/python playwright deno && .venv/bin/playwright install chromium`）。
+
+```sh
+.venv/bin/python tools/e2e.py            # 模擬 X（新UI・旧UI）で一通りの動作を確認。実際の X には接続しない
+.venv/bin/python tools/dom_check.py      # 実際の新UIの HTML（ログアウト状態）でポストの解析を確認
+.venv/bin/python tools/console_probe.py  # 普段のブラウザで確認するためのファイルを ~/Downloads/zombie-hunter-test に作る
+```
+
+X は自動操作のブラウザからのログインを制限するので、ログインが必要な確認は普段のブラウザで行います。
+`console_probe.py` で作った `extension/` を読み込み、x.com で DevTools のコンソールに `console_probe.js` を貼り付けると、
+拡張機能と同じ関数でポスト・メニュー・報告画面を調べて結果を表示します（報告・ブロックは送信しません）。
 
 ## 使用したアイコン
 

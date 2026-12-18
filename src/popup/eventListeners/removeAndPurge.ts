@@ -1,88 +1,84 @@
 import { purgeZombieParam, removeZombieParam } from "../../lib/consts.ts";
-import { sleep } from "../../lib/lib.ts";
+import { withParam } from "../../lib/lib.ts";
 import { ZombiesMap } from "../../lib/zombiesMap.ts";
-import { fetchZombiesFromStorage } from "../../storage/zombieStorage.ts";
-import { purgeZombieClassName, removeUserClassName } from "../consts.ts";
 import {
-  closeTab,
-  getZombieElement,
-  getZombieId,
-  getZombieTweetURL,
-  setZombiesNum,
-} from "./lib.ts";
+  fetchZombiesFromStorage,
+  removeZombieFromStorage,
+} from "../../storage/zombieStorage.ts";
+import {
+  purgeZombieClassName,
+  removeUserClassName,
+  tweetURLClassName,
+  zombieClassNameSelector,
+  zombieListId,
+} from "../consts.ts";
 
 // ----- イベントリスナー -----
+// 一覧は描き直されるので、個々のボタンではなく一覧の要素で受け取る
 
-export function removeUserListener(zombies: ZombiesMap) {
-  const elements = document.getElementsByClassName(removeUserClassName);
-
-  for (const element of elements) {
-    element.addEventListener("click", (event) => {
-      event.preventDefault();
-      purgeOrRemove(element, zombies, getRemoveZombieURL);
-    });
-  }
-}
-
-export function purgeZombieListener(zombies: ZombiesMap) {
-  const elements = document.getElementsByClassName(purgeZombieClassName);
-
-  for (const element of elements) {
-    element.addEventListener("click", (event) => {
-      event.preventDefault();
-      purgeOrRemove(element, zombies, getPurgeZombieURL);
-    });
-  }
-}
-
-// ----- 以下はcontentへの引き継ぎと終了処理 -----
-
-type GetURLType = (href: string, zombieId: string) => string;
-
-async function purgeOrRemove(
-  element: Element,
-  zombies: ZombiesMap,
-  getURL: GetURLType,
-) {
-  const zombieElement = getZombieElement(element);
-  const zombieId = getZombieId(zombieElement);
-  const href = getZombieTweetURL(zombieElement);
-
-  if (!zombieElement || !zombieId || !href) {
+export function zombieListListener() {
+  const list = document.getElementById(zombieListId);
+  if (!list) {
     return;
   }
 
-  // removeの場合はremoveZombieUrl()
-  // purgeの場合はpurgeZombieUrl()
-  const url = getURL(href, zombieId);
-  chrome.tabs.create({ url: url });
+  list.addEventListener("click", async (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) {
+      return;
+    }
 
-  // content/main.tsで処理後saveStorage()されたのを確認して処理終了
-  const fetchedZombies = await fetchZombiesFromStorage();
-  let newZombies = new ZombiesMap(fetchedZombies);
+    const zombieId = target.closest<HTMLElement>(zombieClassNameSelector)
+      ?.dataset.zombieId;
+    if (!zombieId) {
+      return;
+    }
 
-  // 処理後はnewZombiesのlengthが1減るのでそれまで待機
-  while (newZombies.length === zombies.length) {
-    await sleep(1000);
-    const fetchedZombies = await fetchZombiesFromStorage();
-    newZombies = new ZombiesMap(fetchedZombies);
+    if (target.closest(`.${tweetURLClassName}`)) {
+      event.preventDefault();
+      await showZombieTweet(zombieId);
+    } else if (target.closest(`.${removeUserClassName}`)) {
+      event.preventDefault();
+      await removeZombie(zombieId);
+    } else if (target.closest(`.${purgeZombieClassName}`)) {
+      event.preventDefault();
+      await purgeZombie(zombieId);
+    }
+  });
+}
+
+// ----- 以下はcontentへの引き継ぎ -----
+// タブを開くとポップアップは閉じるので、開いた後の処理は content 側で行う
+
+const fetchZombie = async (id: string) =>
+  new ZombiesMap(await fetchZombiesFromStorage()).get(id);
+
+async function showZombieTweet(zombieId: string) {
+  const url = (await fetchZombie(zombieId))?.noHideURL;
+  if (url) {
+    await chrome.tabs.create({ url });
   }
-
-  closeTab();
-
-  zombies.remove(zombieId);
-  zombieElement.remove();
-  setZombiesNum(newZombies.length);
 }
 
-function getRemoveZombieURL(href: string, zombieId: string): string {
-  const url = new URL(href);
-  url.searchParams.append(removeZombieParam, zombieId);
-  return url.toString();
+/**
+ * リストから外し、ブロック解除のためにポストを開く。
+ * 以前はブロック解除が終わってから content 側でリストから外していたため、
+ * ブロック解除に失敗すると（X の画面の変更など）いつまでもリストから消えなかった。
+ */
+async function removeZombie(zombieId: string) {
+  const zombie = await fetchZombie(zombieId);
+  await removeZombieFromStorage(zombieId);
+
+  const url = zombie && withParam(zombie.url, removeZombieParam, zombie.id);
+  if (url) {
+    await chrome.tabs.create({ url });
+  }
 }
 
-function getPurgeZombieURL(href: string, zombieId: string): string {
-  const url = new URL(href);
-  url.searchParams.append(purgeZombieParam, zombieId);
-  return url.toString();
+async function purgeZombie(zombieId: string) {
+  const zombie = await fetchZombie(zombieId);
+  const url = zombie && withParam(zombie.url, purgeZombieParam, zombie.id);
+  if (url) {
+    await chrome.tabs.create({ url });
+  }
 }

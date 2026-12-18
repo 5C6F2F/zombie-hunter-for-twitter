@@ -1,14 +1,11 @@
-import { sleep } from "../../lib/lib.ts";
-import { ZombiesMap } from "../../lib/zombiesMap.ts";
-import { fetchZombiesFromStorage } from "../../storage/zombieStorage.ts";
+import { allPurgeStartURL } from "../../lib/consts.ts";
 import {
-  allPurgeButtonId,
-  allPurgeStopButtonId,
-  zombieClassName,
-  zombieIdClassName,
-} from "../consts.ts";
-import { plusOneToTotalPurgeCounts } from "../others/totalPurgeCounts.ts";
-import { closeTab, hide, setZombiesNum, showFlex } from "./lib.ts";
+  fetchAllPurgeRunning,
+  saveAllPurgeRunning,
+} from "../../storage/allPurgeStorage.ts";
+import { fetchZombiesFromStorage } from "../../storage/zombieStorage.ts";
+import { allPurgeButtonId, allPurgeStopButtonId } from "../consts.ts";
+import { hide, showFlex } from "./lib.ts";
 
 export function allPurgeListener() {
   const allPurgeButton = document.getElementById(allPurgeButtonId);
@@ -20,68 +17,35 @@ export function allPurgeListener() {
 
   allPurgeButton.addEventListener("click", async (event) => {
     event.preventDefault();
+
+    if ((await fetchZombiesFromStorage()).length === 0) {
+      return;
+    }
+
+    await saveAllPurgeRunning(true);
+    await chrome.tabs.create({ url: allPurgeStartURL });
+  });
+
+  // 処理中のタブは、いま通報している人の処理を終えたところで止まる
+  allPurgeStopButton.addEventListener("click", async (event) => {
+    event.preventDefault();
+    await saveAllPurgeRunning(false);
+  });
+}
+
+export async function renderAllPurgeState(): Promise<void> {
+  const allPurgeButton = document.getElementById(allPurgeButtonId);
+  const allPurgeStopButton = document.getElementById(allPurgeStopButtonId);
+
+  if (!allPurgeButton || !allPurgeStopButton) {
+    return;
+  }
+
+  if (await fetchAllPurgeRunning()) {
     hide(allPurgeButton);
     showFlex(allPurgeStopButton);
-
-    chrome.tabs.create({ url: "https://twitter.com?all-purge=true" });
-
-    await waitAllPurgeCompleteAndChangePopup(allPurgeStopButton);
-
-    closeTab();
-
+  } else {
     showFlex(allPurgeButton);
     hide(allPurgeStopButton);
-  });
-
-  allPurgeStopButton.addEventListener("click", (event) => {
-    event.preventDefault();
-    showFlex(allPurgeButton);
-    hide(allPurgeStopButton);
-  });
-}
-
-async function waitAllPurgeCompleteAndChangePopup(
-  allPurgeStopButton: HTMLElement,
-) {
-  let flag = true;
-  allPurgeStopButton.addEventListener("click", () => {
-    flag = false;
-  });
-
-  const fetchedZombies = await fetchZombiesFromStorage();
-  const zombies = new ZombiesMap(fetchedZombies);
-
-  while (flag && zombies.length > 0) {
-    await sleep(1000);
-    const fetchedZombies = await fetchZombiesFromStorage();
-    const newZombies = new ZombiesMap(fetchedZombies);
-
-    if (newZombies.length === zombies.length) {
-      continue;
-    }
-
-    // 登録済みのidの中から処理済みのidを探す
-    for (const id of zombies.ids()) {
-      if (!newZombies.has(id)) {
-        zombies.remove(id);
-        removePurgedZombieElement(id);
-      }
-    }
-
-    setZombiesNum(zombies.length);
-    await plusOneToTotalPurgeCounts();
-  }
-}
-
-function removePurgedZombieElement(id: string) {
-  const elements = document.getElementsByClassName(zombieClassName);
-  for (const element of elements) {
-    // 登録済みのidが処理済みであればポップアップから削除
-    if (
-      element.getElementsByClassName(zombieIdClassName)[0].textContent == id
-    ) {
-      element.remove();
-      break;
-    }
   }
 }

@@ -1,19 +1,15 @@
-import { ZombiesMap } from "../lib/zombiesMap.ts";
 import { allPurgeListener } from "./eventListeners/allPurge.ts";
-import {
-  purgeZombieListener,
-  removeUserListener,
-} from "./eventListeners/removeAndPurge.ts";
-import { showZombieTweetListener } from "./eventListeners/showZombieTweet.ts";
+import { clearZombiesListener } from "./eventListeners/clearZombies.ts";
+import { importExportListener } from "./eventListeners/importExport.ts";
+import { openCloseButtonEvent } from "./eventListeners/openCloseButton.ts";
+import { zombieListListener } from "./eventListeners/removeAndPurge.ts";
+import { settingsEventListener } from "./others/settings.ts";
 
-export function popupEventListener(zombies: ZombiesMap) {
-  if (zombies.length === 0) {
-    return;
-  }
-
+export function popupEventListener() {
+  openCloseButtonEvent();
+  settingsEventListener();
+  importExportListener();
   allPurgeListener();
-
-  showZombieTweetListener(zombies);
-  removeUserListener(zombies);
-  purgeZombieListener(zombies);
+  zombieListListener();
+  clearZombiesListener();
 }

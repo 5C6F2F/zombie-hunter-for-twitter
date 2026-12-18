@@ -77,6 +77,28 @@ html {
         margin: 0;
       }
 
+      #clear-zombies {
+        display: none;
+        justify-content: flex-end;
+        margin-bottom: 6px;
+
+        #clear-zombies-button {
+          font-size: 13px;
+          padding: 4px 10px;
+          border: solid 1px rgb(200, 200, 200);
+          border-radius: 9999px;
+          background: none;
+          cursor: pointer;
+          transition: background-color 0.3s;
+
+          &:hover,
+          &.confirming {
+            background-color: #fcdcde;
+            transition: background-color 0.3s;
+          }
+        }
+      }
+
       .zombie {
         border-top: solid 1px rgb(200, 200, 200);
         border-bottom: solid 1px rgb(200, 200, 200);
@@ -87,14 +109,23 @@ html {
 
         .tweet-content {
           flex-grow: 1;
+          // 長い名前・IDでも縮められるようにする（既定の min-width: auto だとボタンが右に押し出される）
+          min-width: 0;
           padding: 6px;
 
           .zombie-profile {
             display: flex;
+            flex-wrap: wrap;
             justify-self: flex-start;
-            gap: 10px;
+            column-gap: 10px;
             padding-left: 3px;
             padding-bottom: 3px;
+
+            .zombie-name,
+            .zombie-id {
+              min-width: 0;
+              overflow-wrap: anywhere;
+            }
           }
 
           .tweet-text {
@@ -107,6 +138,7 @@ html {
         .options {
           margin-top: 5px;
           display: flex;
+          flex-shrink: 0;
           transform: translateY(-2px);
 
           > * {

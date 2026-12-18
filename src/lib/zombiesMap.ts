@@ -1,13 +1,42 @@
 import { User } from "./user.ts";
 import { Zombie } from "./zombie.ts";
 
+type ImportedZombie = {
+  readonly id: string;
+  readonly name: string;
+  readonly text: string;
+  readonly url: string;
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null;
+
+function parseImportedZombie(value: unknown): ImportedZombie | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+  const { id, name, text, url } = value;
+  if (typeof id !== "string" || id.length === 0 || typeof url !== "string") {
+    return null;
+  }
+  return {
+    id,
+    name: typeof name === "string" ? name : "",
+    text: typeof text === "string" ? text : "",
+    url,
+  };
+}
+
+// ユーザーIDは大文字小文字を区別しない（新UIでは表示とリンク先で大文字小文字が違うことがある）
+const toKey = (id: string): string => id.toLowerCase();
+
 export class ZombiesMap {
   private _zombies: Map<string, Zombie>;
 
-  constructor(initialZombies: Zombie[]) {
+  constructor(initialZombies: Iterable<Zombie>) {
     this._zombies = new Map();
     for (const zombie of initialZombies) {
-      this._zombies.set(zombie.id, zombie);
+      this._zombies.set(toKey(zombie.id), zombie);
     }
   }
 
@@ -15,8 +44,11 @@ export class ZombiesMap {
     return this._zombies.size;
   }
 
-  ids(): IterableIterator<string> {
-    return this._zombies.keys();
+  /** 保存されている表記のままのID */
+  *ids(): IterableIterator<string> {
+    for (const zombie of this._zombies.values()) {
+      yield zombie.id;
+    }
   }
 
   values(): IterableIterator<Zombie> {
@@ -25,21 +57,21 @@ export class ZombiesMap {
 
   add(zombie: User) {
     this._zombies.set(
-      zombie.id,
+      toKey(zombie.id),
       new Zombie(zombie.id, zombie.name, zombie.text, zombie.url),
     );
   }
 
   remove(id: string) {
-    this._zombies.delete(id);
+    this._zombies.delete(toKey(id));
   }
 
   has(id: string): boolean {
-    return this._zombies.has(id);
+    return this._zombies.has(toKey(id));
   }
 
   get(id: string): Zombie | undefined {
-    return this._zombies.get(id);
+    return this._zombies.get(toKey(id));
   }
 
   parseToHTML(): HTMLElement | null {
@@ -50,7 +82,7 @@ export class ZombiesMap {
     const html = document.createElement("div");
 
     // add()では末尾に追加されるので追加順に表示するため逆順にする
-    for (const [_, zombie] of [...this._zombies].reverse()) {
+    for (const zombie of [...this._zombies.values()].reverse()) {
       html.appendChild(zombie.toHTML());
     }
 
@@ -67,22 +99,26 @@ export class ZombiesMap {
     return JSON.stringify(data, null, 2);
   }
 
-  importData(jsonString: string): boolean {
-    let data: Zombie[];
+  /** 失敗した場合は理由を返す。既に存在するIDは無視し、新しいデータのみ追加する */
+  importData(jsonString: string): string | null {
+    let data: unknown;
     try {
       data = JSON.parse(jsonString);
     } catch (e) {
-      console.error("Failed to import data:", e);
-      return false;
+      return `JSON として読み込めません: ${
+        e instanceof Error ? e.message : String(e)
+      }`;
+    }
+    if (!Array.isArray(data)) {
+      return "ファイルの形式が違います（配列ではありません）";
     }
 
-    for (const item of data) {
-      // 既に存在するIDは無視し、新しいデータのみ追加する
-      if (item.id && !this.has(item.id)) {
+    for (const item of data.map(parseImportedZombie)) {
+      if (item && !this.has(item.id)) {
         this.add(new Zombie(item.id, item.name, item.text, item.url));
       }
     }
 
-    return true;
+    return null;
   }
 }

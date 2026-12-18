@@ -1,50 +1,45 @@
 import { Settings } from "../lib/settings.ts";
-import { ZombiesMap } from "../lib/zombiesMap.ts";
 import {
-  noZombiesId,
-  totalPurgeCountsId,
-  zombiesElementId,
-  zombiesNumId,
-} from "./consts.ts";
-import { hide } from "./eventListeners/lib.ts";
-import { openCloseButtonEvent } from "./eventListeners/openCloseButton.ts";
-import { popupEventListener } from "./popupEventListeners.ts";
-import { reflectSettings, settingsEventListener } from "./others/settings.ts";
-import { hideImportResultMessages } from "./others/importResultMessage.ts";
-import { importExportListener } from "./eventListeners/importExport.ts";
+  allPurgeRunningKeyForStorage,
+  totalPurgeCountsKeyForStorage,
+  zombiesKeyForStorage,
+} from "../storage/consts.ts";
 import { fetchSettingsFromStorage } from "../storage/settingStorage.ts";
-import { fetchZombiesFromStorage } from "../storage/zombieStorage.ts";
-import { fetchTotalPurgeCounts } from "../storage/purgeCountStorage.ts";
+import { renderAllPurgeState } from "./eventListeners/allPurge.ts";
+import { hideImportResultMessages } from "./others/importResultMessage.ts";
+import { reflectSettings } from "./others/settings.ts";
+import { renderTotalPurgeCounts } from "./others/totalPurgeCounts.ts";
+import { popupEventListener } from "./popupEventListeners.ts";
+import { renderZombies } from "./zombieList.ts";
 
-openCloseButtonEvent();
-settingsEventListener();
+popupEventListener();
 hideImportResultMessages();
+
+// 通報・削除はタブ側で進むので、ストレージの変化を受けて表示を更新する
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== "local") {
+    return;
+  }
+  if (zombiesKeyForStorage in changes) {
+    void renderZombies();
+  }
+  if (totalPurgeCountsKeyForStorage in changes) {
+    void renderTotalPurgeCounts();
+  }
+  if (allPurgeRunningKeyForStorage in changes) {
+    void renderAllPurgeState();
+  }
+});
 
 (async () => {
   const fetchedSettings = await fetchSettingsFromStorage();
-  const settings = new Settings(fetchedSettings);
-  reflectSettings(settings);
+  reflectSettings(new Settings(fetchedSettings));
 
-  const fetchedZombies = await fetchZombiesFromStorage();
-  const zombies = new ZombiesMap(fetchedZombies);
-
-  importExportListener(zombies);
-
-  const zombieHTML = zombies.parseToHTML();
-  const zombiesElement = document.getElementById(zombiesElementId);
-  const zombiesNum = document.getElementById(zombiesNumId);
-  const noZombies = document.getElementById(noZombiesId);
-
-  if (zombieHTML && zombiesElement && zombiesNum && noZombies) {
-    hide(noZombies);
-    zombiesNum.innerText = zombies.length.toString();
-    zombiesElement.appendChild(zombieHTML);
-    popupEventListener(zombies);
-  }
-
-  const totalPurgeCountsElement = document.getElementById(totalPurgeCountsId);
-  const totalPurgeCounts = await fetchTotalPurgeCounts();
-  if (totalPurgeCountsElement) {
-    totalPurgeCountsElement.textContent = totalPurgeCounts.toLocaleString();
-  }
-})();
+  await Promise.all([
+    renderZombies(),
+    renderTotalPurgeCounts(),
+    renderAllPurgeState(),
+  ]);
+})().catch((error: unknown) => {
+  console.error("[Zombie Hunter for Twitter]", error);
+});
