@@ -47,6 +47,43 @@
 + 500人~を一度に通報した際、自動的にログアウトされることがあります。
     ログインすればいつも通り使えます。
 
+## 使用したアイコン
+
+### [HUMAN PICTOGRAM 2.0](https://pictogram2.com)
+
++ [[No.0061] ゾンビにはバット](https://pictogram2.com/?p=194)
++ [[No.0099] 旗を振る人](https://pictogram2.com/?p=280)
+
+### [Lucide](https://lucide.dev)
+
++ [play](https://lucide.dev/icons/play)
++ [pause](https://lucide.dev/icons/pause)
++ [ban](https://lucide.dev/icons/ban)
+
+### [カクレノ](https://kotonohaworks.com/free-icons/)
+
++ [外部リンク](https://kotonohaworks.com/free-icons/gaibu-link/)
++ [ゴミ箱／削除](https://kotonohaworks.com/free-icons/gomibako/)
+
+## ライセンス
+
+[LICENSE.md](https://github.com/5C6F2F/zombie-hunter-for-twitter/blob/main/LICENSE.md)を見てください。
+
+この拡張機能は、tapioka.zip | シノ二ム (@tippumanf28) 氏の「zombie-buster」にインスパイアされて制作に至りました。
+素晴らしい作品に感謝しております。
+
+---
+
+&nbsp;
+
+&nbsp;
+
+&nbsp;
+
+&nbsp;
+
+&nbsp;
+
 ## 開発
 
 ```sh
@@ -70,24 +107,4 @@ X は自動操作のブラウザからのログインを制限するので、ロ
 `console_probe.py` で作った `extension/` を読み込み、x.com で DevTools のコンソールに `console_probe.js` を貼り付けると、
 拡張機能と同じ関数でポスト・メニュー・報告画面を調べて結果を表示します（報告・ブロックは送信しません）。
 
-## 使用したアイコン
 
-### [HUMAN PICTOGRAM 2.0](https://pictogram2.com)
-
-+ [[No.0061] ゾンビにはバット](https://pictogram2.com/?p=194)
-+ [[No.0099] 旗を振る人](https://pictogram2.com/?p=280)
-
-### [Lucide](https://lucide.dev)
-
-+ [play](https://lucide.dev/icons/play)
-+ [pause](https://lucide.dev/icons/pause)
-+ [ban](https://lucide.dev/icons/ban)
-
-### [カクレノ](https://kotonohaworks.com/free-icons/)
-
-+ [外部リンク](https://kotonohaworks.com/free-icons/gaibu-link/)
-+ [ゴミ箱／削除](https://kotonohaworks.com/free-icons/gomibako/)
-
-## ライセンス
-
-[LICENSE.md](https://github.com/5C6F2F/zombie-hunter-for-twitter/blob/main/LICENSE.md)を見てください。
