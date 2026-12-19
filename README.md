@@ -107,4 +107,9 @@ X は自動操作のブラウザからのログインを制限するので、ロ
 `console_probe.py` で作った `extension/` を読み込み、x.com で DevTools のコンソールに `console_probe.js` を貼り付けると、
 拡張機能と同じ関数でポスト・メニュー・報告画面を調べて結果を表示します（報告・ブロックは送信しません）。
 
+### リリース
 
+`public/manifest.json` を変更したコミットが main に入ると、GitHub Actions（`.github/workflows/release.yml`）が
+`v<version>` のリリースを作り、ストアにアップロードする zip を添付します。
+同じ version のタグが既にあると失敗するので、manifest.json を変えるときは version も上げてください。
+Actions の画面から手動でも実行できます（main のみ）。
