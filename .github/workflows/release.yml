@@ -1,0 +1,67 @@
+# public/manifest.json の変更が main に入ったら、その version で GitHub Release を作り、
+# Chrome ウェブストアにアップロードする zip を添付する
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [public/manifest.json]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: manifest.json の version を読む
+        id: version
+        run: |
+          version=$(jq -er '.version' public/manifest.json)
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+      - name: 同じ version のタグがないことを確かめる
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          code=0
+          git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null || code=$?
+          case "$code" in
+            0) echo "::error::$TAG は既にあります。public/manifest.json の version を上げてください"; exit 1 ;;
+            2) ;;
+            *) echo "::error::タグを確認できませんでした (git ls-remote の終了コード: $code)"; exit "$code" ;;
+          esac
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: 型チェック
+        run: deno check --allow-import src
+
+      - name: ビルド
+        run: deno task build
+
+      - name: zip にまとめる
+        id: zip
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          path="$RUNNER_TEMP/zombie-hunter-for-twitter-$TAG.zip"
+          (cd dist && zip -r -X "$path" .)
+          echo "path=$path" >> "$GITHUB_OUTPUT"
+
+      - name: リリースを作る
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          ZIP: ${{ steps.zip.outputs.path }}
+        run: gh release create "$TAG" "$ZIP" --target "$GITHUB_SHA" --title "$TAG" --generate-notes
