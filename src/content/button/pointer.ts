@@ -30,8 +30,15 @@ type Decision =
   /** 続けて押しているが、次のポストのボタンがない。X に渡すとポストなどが開いてしまうので捨てる */
   | { readonly kind: "Ignore" }
   /** ブロックの操作中に別の場所を押した。X に渡すとメニューが閉じたりページが移動したりするので、終わるまで待つ */
-  | { readonly kind: "Hold" }
+  | { readonly kind: "Hold"; readonly target: Element | undefined }
   | { readonly kind: "Pass" };
+
+/** 押し下げた位置と、そのときに決めた扱い */
+type Pressing = {
+  readonly x: number;
+  readonly y: number;
+  readonly decision: Decision;
+};
 
 const eventTypes = [
   "pointerdown",
@@ -42,9 +49,11 @@ const eventTypes = [
   "dblclick",
 ] as const;
 
-// 続けて押しているとみなす間隔と、その間にポインターが動いてもよい距離
+// 続けて押しているとみなす間隔
 const repeatMs = 1000;
-const repeatDistance = 10;
+
+// 続けて押している間や、押し下げてから離すまでの間に、ポインターが動いてもよい距離
+const maxDrift = 10;
 
 // 続けて押しているときに、次のポストのボタンを押したとみなす範囲。
 // 次のポストのボタンは、「リポストしました」の見出しで約20px、新UIでは消した行1つにつき1px、上下にずれる
@@ -83,16 +92,21 @@ function findNextButton(
     .sort((a, b) => Math.abs(a.offset) - Math.abs(b.offset))[0];
 }
 
+const isNear = (
+  { clientX, clientY }: MouseEvent,
+  { x, y }: { readonly x: number; readonly y: number },
+): boolean => Math.hypot(clientX - x, clientY - y) <= maxDrift;
+
 const isRepeated = (event: MouseEvent, last: Press): boolean =>
-  event.timeStamp - last.at < repeatMs &&
-  Math.hypot(event.clientX - last.x, event.clientY - last.y) <= repeatDistance;
+  event.timeStamp - last.at < repeatMs && isNear(event, last);
 
 function decide(
   event: MouseEvent,
   last: Press | null,
   phase: Phase,
 ): Decision {
-  const button = elementAt(event)?.closest<HTMLElement>(hideButtonSelector);
+  const target = elementAt(event);
+  const button = target?.closest<HTMLElement>(hideButtonSelector);
   if (button) {
     return { kind: "Press", button, offset: 0 };
   }
@@ -105,7 +119,28 @@ function decide(
     const next = phase === "Asking" ? undefined : findNextButton(event);
     return next ? { kind: "Press", ...next } : { kind: "Ignore" };
   }
-  return phase === "Operating" ? { kind: "Hold" } : { kind: "Pass" };
+  return phase === "Operating" ? { kind: "Hold", target } : { kind: "Pass" };
+}
+
+/** ポストを消した直後は、次のポストがまだ上がってきていないことがあるので、離したときにもう一度探す */
+function decideOnRelease(event: MouseEvent, decision: Decision): Decision {
+  if (decision.kind !== "Ignore") {
+    return decision;
+  }
+  const next = findNextButton(event);
+  return next ? { kind: "Press", ...next } : decision;
+}
+
+/** 押し下げたものの上か、その近くで離したか。違えば、押すのをやめたとみなす */
+function isReleasedInPlace(event: MouseEvent, pressing: Pressing): boolean {
+  const { decision } = pressing;
+  const pressed = decision.kind === "Press"
+    ? decision.button
+    : decision.kind === "Hold"
+    ? decision.target
+    : undefined;
+  return isNear(event, pressing) ||
+    (pressed?.contains(elementAt(event) ?? null) ?? false);
 }
 
 function press(zombies: ZombiesMap, button: HTMLElement): void {
@@ -131,10 +166,13 @@ function press(zombies: ZombiesMap, button: HTMLElement): void {
 export function listenToPointer(zombies: ZombiesMap): void {
   let last: Press | null = null;
   let held: MouseEvent | null = null;
+  let pressing: Pressing = { x: 0, y: 0, decision: { kind: "Pass" } };
 
   /** 待たせていたクリックを、ブロックの操作が終わってから X に渡す */
-  async function passLater(event: MouseEvent): Promise<void> {
-    const target = elementAt(event);
+  async function passLater(
+    event: MouseEvent,
+    target: Element | undefined,
+  ): Promise<void> {
     held = event;
     await Promise.race([waitForOperations(), sleep(maxHoldMs)]);
     if (held === event && target?.isConnected && currentPhase() !== "Asking") {
@@ -142,28 +180,12 @@ export function listenToPointer(zombies: ZombiesMap): void {
     }
   }
 
-  const onEvent = (event: MouseEvent): void => {
-    if (event.button !== 0) {
-      return;
-    }
-    const decision = decide(event, last, currentPhase());
-    if (decision.kind === "Pass") {
-      return;
-    }
-    event.stopImmediatePropagation();
-    // 画像のドラッグや文字の選択、フォーカスの移動、リンク先への移動を起こさない
-    if (event.type === "mousedown" || event.type === "click") {
-      event.preventDefault();
-    }
-    if (event.type !== "click") {
-      return;
-    }
+  const act = (event: MouseEvent, decision: Decision): void => {
     if (decision.kind === "Hold") {
-      void passLater(event);
+      void passLater(event, decision.target);
       return;
     }
-    // 確認画面が出ている間は延ばさず、少し経てば答えられるようにする
-    if (event.isTrusted && currentPhase() !== "Asking") {
+    if (event.isTrusted) {
       last = { x: event.clientX, y: event.clientY, at: event.timeStamp };
     }
     if (decision.kind === "Press") {
@@ -172,6 +194,52 @@ export function listenToPointer(zombies: ZombiesMap): void {
         // さらに続けて押せるよう、次のボタンがポインターの下に来るように合わせる
         globalThis.scrollBy({ top: decision.offset, behavior: "instant" });
       }
+    }
+  };
+
+  /**
+   * 押し下げたときに見えていたものを押したことにして、離したときに実行する。
+   * 押し下げてから離すまでの間に X のメニューなどが開閉すると、click は別の要素に届くか、来なくなるので、当てにしない。
+   */
+  const onEvent = (event: MouseEvent): void => {
+    if (event.button !== 0) {
+      return;
+    }
+    // スクリプトやキーボードから押されたときは、押し下げずに click だけが来る
+    const isByMouse = event.isTrusted &&
+      (event.type !== "click" || event.detail > 0);
+    if (
+      isByMouse && (event.type === "pointerdown" || event.type === "mousedown")
+    ) {
+      pressing = {
+        x: event.clientX,
+        y: event.clientY,
+        decision: decide(event, last, currentPhase()),
+      };
+    }
+    const decision = isByMouse
+      ? pressing.decision
+      : decide(event, last, currentPhase());
+    if (decision.kind === "Pass") {
+      return;
+    }
+    event.stopImmediatePropagation();
+    // 画像のドラッグや文字の選択、フォーカスの移動、リンク先への移動を起こさない
+    if (event.type === "mousedown" || event.type === "click") {
+      event.preventDefault();
+    }
+    if (!isByMouse) {
+      if (event.type === "click") {
+        act(event, decision);
+      }
+      return;
+    }
+    // 離す前にフォロー中の人の確認画面が出たときは、答えるのを待つ
+    if (
+      event.type === "mouseup" && currentPhase() !== "Asking" &&
+      isReleasedInPlace(event, pressing)
+    ) {
+      act(event, decideOnRelease(event, decision));
     }
   };
 

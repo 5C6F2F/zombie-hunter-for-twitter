@@ -268,8 +268,9 @@ def button_center(page: Page, index: int) -> tuple[float, float]:
     return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
 
 
-def press_mouse(page: Page) -> None:
+def press_mouse(page: Page, hold_ms: int = 0) -> None:
     page.mouse.down()
+    page.wait_for_timeout(hold_ms)
     page.mouse.up()
 
 
@@ -277,6 +278,22 @@ def press_repeatedly(page: Page, count: int, interval_ms: int = 120) -> None:
     """ポインターを動かさずに、いまの位置を続けて押す"""
     for _ in range(count):
         press_mouse(page)
+        page.wait_for_timeout(interval_ms)
+
+
+def press_down_the_row(page: Page, count: int, first: int = 0, interval_ms: int = 120, hold_ms: int = 0) -> None:
+    """
+    first 番目の非表示ボタンにポインターを合わせ、動かさずに続けて押す。
+    次のポストが上がってくる前に押しても誰も消えないので、人と同じように、来たのを見てから押す
+    """
+    x, y = button_center(page, first)
+    page.mouse.move(x, y)
+    for _ in range(count):
+        page.wait_for_function("""([x, y]) => [...document.querySelectorAll('img.hide-button')].some((button) => {
+          const { left, top, width, height } = button.getBoundingClientRect();
+          return width > 0 && Math.abs(left + width / 2 - x) < 24 && Math.abs(top + height / 2 - y) < 48;
+        })""", arg=[x, y])
+        press_mouse(page, hold_ms)
         page.wait_for_timeout(interval_ms)
 
 
@@ -1130,14 +1147,95 @@ def test_hide_in_a_row(env: Env) -> None:
     page.goto("https://x.com/home")
     page.locator("img.hide-button").nth(3).wait_for()
     pressed, rest = people[:20], people[20:]
-    page.mouse.move(*button_center(page, 0))
-    press_repeatedly(page, len(pressed))
+    press_down_the_row(page, len(pressed))
     wait_until(lambda: all(u.blocked for u in pressed), 10, "全員ブロックされる")
     pause(1)
     assert blocked_handles(env) == [u.handle for u in pressed]
     assert sorted(env.zombie_ids()) == [f"@{u.handle}" for u in pressed]
     assert shown_authors(page)[0] == rest[0].handle, shown_authors(page)
     assert page.url == "https://x.com/home" and notification(page) == "", (page.url, notification(page))
+
+
+def test_hide_in_a_row_on_slow_computer(env: Env) -> None:
+    """パソコンが遅くても、人が押すように続けて押した分を取りこぼさない（押し下げてから離すまでの間にメニューが閉じると、click は来ない）"""
+    people = users(*(f"user{i}" for i in range(10)))
+    for u in people:
+        env.mock.add(u)
+    page = env.new_page()
+    page.goto("https://x.com/home")
+    page.locator("img.hide-button").nth(3).wait_for()
+    pressed, rest = people[:7], people[7:]
+    # playwright の型では、送る内容が中身の分からない Dict になっている
+    env.ctx.new_cdp_session(page).send("Emulation.setCPUThrottlingRate", {"rate": 4})  # pyright: ignore[reportUnknownMemberType]
+    press_down_the_row(page, len(pressed), interval_ms=80, hold_ms=80)
+    wait_until(lambda: all(u.blocked for u in pressed), 15, "全員ブロックされる")
+    pause(1)
+    assert blocked_handles(env) == [u.handle for u in pressed]
+    assert shown_authors(page)[0] == rest[0].handle, shown_authors(page)
+    assert page.url == "https://x.com/home" and notification(page) == "", (page.url, notification(page))
+
+
+def test_menu_closes_while_pressing(env: Env) -> None:
+    """押し下げてから離すまでの間に、隠した確認画面が閉じても、押し下げたときに見えていたものを押したことにする"""
+    for u in users("zombie1", "zombie2", "friend1", "friend2"):
+        env.mock.add(u)
+    env.mock.confirm_delay_ms = 400
+    page = env.new_page()
+    page.goto("https://x.com/home")
+    page.locator("img.hide-button").nth(3).wait_for()
+    hidden_confirm = page.locator("[data-zombie-hunter-hidden]", has=page.locator(CONFIRM_DIALOG))
+
+    def press_until_closed() -> None:
+        hidden_confirm.wait_for(state="attached")
+        page.mouse.down()
+        hidden_confirm.wait_for(state="detached")
+        page.mouse.up()
+
+    page.mouse.move(*button_center(page, 0))
+    press_mouse(page)
+    press_until_closed()
+    # 続けて、別の人のポストの本文を押す
+    text = page.locator("article:visible", has_text="friend2").get_by_text("ゾンビのポスト").bounding_box()
+    assert text is not None
+    page.mouse.move(text["x"] + 5, text["y"] + text["height"] / 2)
+    press_until_closed()
+    wait_until(lambda: page.url.endswith(env.mock.user("friend2").status_path), 3, "押したポストが開く")
+    assert blocked_handles(env) == ["zombie1", "zombie2"] and notification(page) == "", notification(page)
+
+
+def test_press_moved_away(env: Env) -> None:
+    """ボタンを押し下げたまま別の場所へ動かして離したら、何もしない"""
+    for u in users("zombie1", "zombie2"):
+        env.mock.add(u)
+    page = env.new_page()
+    page.goto("https://x.com/home")
+    page.locator("img.hide-button").nth(1).wait_for()
+    x, y = button_center(page, 0)
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x - 300, y + 5)
+    page.mouse.up()
+    pause(1)
+    assert blocked_handles(env) == env.zombie_ids() == [] and page.url == "https://x.com/home", page.url
+    assert shown_authors(page) == ["zombie1", "zombie2"]
+
+
+def test_page_shifts_while_pressing(env: Env) -> None:
+    """押している間に一覧がずれても、離したときに下にいた別の人をブロックしない"""
+    for u in users("friend1", "zombie1", "friend2"):
+        env.mock.add(u)
+    page = env.new_page()
+    page.goto("https://x.com/home")
+    page.locator("img.hide-button").nth(2).wait_for()
+    (_, above), (x, y) = button_center(page, 0), button_center(page, 1)
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.evaluate("(shift) => { document.body.style.paddingTop = `${shift}px`; }", y - above)
+    assert abs(button_center(page, 0)[1] - y) < 2, "一覧がずれていない"
+    page.mouse.up()
+    wait_until(lambda: env.mock.user("zombie1").blocked, 5, "押した人がブロックされる")
+    pause(1)
+    assert blocked_handles(env) == ["zombie1"] and env.zombie_ids() == ["@zombie1"]
 
 
 def test_hide_in_a_row_ignores_other_content(env: Env) -> None:
@@ -1169,13 +1267,21 @@ def test_hide_in_a_row_does_not_answer_confirm(env: Env) -> None:
     page.locator("img.hide-button").nth(3).wait_for()
     page.evaluate(RECORD_OVERLAYS)
     page.mouse.move(*button_center(page, 0))
-    press_repeatedly(page, 5)
+    # 確認画面が出るまで押し続け、出てからも勢いで3回押す
+    count = 0
+    while page.evaluate("() => globalThis.overlayRecord.added") == 0:
+        press_repeatedly(page, 1)
+        count += 1
+        assert count < 30, "確認画面が出ない"
+    press_repeatedly(page, 3, interval_ms=30)
     pause(0.5)
     record = page.evaluate("() => globalThis.overlayRecord")
     assert record["added"] == 1 and record["menu"] == 0, f"確認画面が見えない: {record}"
+    registered = env.zombie_ids()
     assert blocked_handles(env) == ["zombie1"]
+    assert "@friend" in registered and len(registered) <= count, f"確認画面が出た後に押した分も登録された: {registered}"
     page.locator(CONFIRM_DIALOG).get_by_text("キャンセル").click()
-    wait_until(lambda: env.zombie_ids() == ["@zombie1"], 5, "リストから外れる")
+    wait_until(lambda: env.zombie_ids() == [i for i in registered if i != "@friend"], 5, "リストから外れる")
     wait_until(lambda: "friend" in shown_authors(page), 3, "再表示される")
     assert not friend.blocked and page.evaluate("() => document.body.style.overflow") == ""
 
@@ -1272,8 +1378,7 @@ def test_hide_reply_keeps_focus(env: Env) -> None:
     if env.mock.mode == "new":
         # 新UIは、ページを開いて少し経つと、元のポストにフォーカスを移す
         wait_until(lambda: page.evaluate("() => document.activeElement !== document.body"), 5, "最初のフォーカス")
-    page.mouse.move(*button_center(page, 1))
-    press_repeatedly(page, 2)
+    press_down_the_row(page, 2, first=1)
     wait_until(lambda: blocked_handles(env) == ["zombie1", "zombie2"], 5, "2人ともブロックされる")
     pause(1)
     assert page.evaluate("() => document.activeElement === document.body"), \
@@ -1485,8 +1590,12 @@ TESTS: dict[Screen, list[Test]] = {
         test_click_through_hidden_overlay,
         test_hide_two_posts_quickly,
         test_hide_in_a_row,
+        test_hide_in_a_row_on_slow_computer,
         test_hide_in_a_row_ignores_other_content,
         test_hide_in_a_row_does_not_answer_confirm,
+        test_menu_closes_while_pressing,
+        test_press_moved_away,
+        test_page_shifts_while_pressing,
         test_open_post_right_after_hide,
         test_scroll_right_after_hide,
         test_failure_message_disappears,
@@ -1532,8 +1641,12 @@ TESTS: dict[Screen, list[Test]] = {
         test_click_through_hidden_overlay,
         test_hide_two_posts_quickly,
         test_hide_in_a_row,
+        test_hide_in_a_row_on_slow_computer,
         test_hide_in_a_row_ignores_other_content,
         test_hide_in_a_row_does_not_answer_confirm,
+        test_menu_closes_while_pressing,
+        test_press_moved_away,
+        test_page_shifts_while_pressing,
         test_open_post_right_after_hide,
         test_scroll_right_after_hide,
         test_failure_message_disappears,
@@ -1549,6 +1662,7 @@ TESTS: dict[Screen, list[Test]] = {
 # X の画面に関係しないか、本物の新UIでは再現できないか、時間がかかりすぎるもの
 MOCK_ONLY: tuple[Test, ...] = (
     test_hide_in_a_row_ignores_other_content,
+    test_menu_closes_while_pressing,
     test_hide_after_extension_update,
     test_all_purge_outlasts_long_limit,
     test_all_purge_outlasts_unknown_failure,
