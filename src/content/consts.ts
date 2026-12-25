@@ -31,11 +31,7 @@ export const engagementGroupSelector =
   "[role='group'], [data-engagement-action]";
 
 // 三点リーダーを押した際に開くメニュー
-export const menuSelectors: readonly string[] = [
-  "div[data-testid='Dropdown']",
-  "[role='menu']",
-];
-export const openMenuSelector = menuSelectors.join(", ");
+export const openMenuSelector = "div[data-testid='Dropdown'], [role='menu']";
 
 // メニューの項目
 export const menuItemSelector = "[role='menuitem']";
@@ -76,19 +72,12 @@ export const confirmBlockButtonSelector =
 // 確認ダイアログ（新UI）
 export const dialogSelector = "[role='alertdialog'], [role='dialog']";
 
-// 画面に重なって出る確認画面と、その周りを暗くする背景
-// 旧UI: #layers の直下に、背景（data-testid='mask'）と確認画面をまとめた要素が出る
-// 新UI: 背景と確認画面がそれぞれ data-slot を持つ
-export const overlaySelectors: readonly string[] = [
-  "#layers > div:has([data-testid='mask'], [data-testid='confirmationSheetConfirm'])",
-  "[data-testid='mask']",
-  "[data-testid='confirmationSheetDialog']",
-  "[data-slot='xds-modal-backdrop']",
-  "[data-slot='xds-modal-viewport']",
-];
+// 確認画面と、その周りを暗くする背景（旧UI: mask、新UI: xds-modal-backdrop）
+export const confirmOverlaySelector =
+  `${dialogSelector}, [data-testid='mask'], [data-slot='xds-modal-backdrop']`;
 
-// 操作の前から開いていた画面（画像の拡大表示など）に付ける印。これは隠さない
-export const keepOverlayAttribute = "data-zombie-hunter-keep";
+// 見せずに操作している間のメニューや確認画面に付ける印
+export const hiddenOverlayAttribute = "data-zombie-hunter-hidden";
 
 // ----- 通報 -----
 

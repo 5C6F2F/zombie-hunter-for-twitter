@@ -222,6 +222,30 @@ def shown_authors(page: Page) -> list[str]:
       .map((a) => a.querySelector('a[href^="/"]')?.getAttribute('href').slice(1)).filter(Boolean)""")
 
 
+def button_center(page: Page, index: int) -> tuple[float, float]:
+    """見えている非表示ボタンのうち index 番目の中心"""
+    box = page.locator("img.hide-button:visible").nth(index).bounding_box()
+    assert box is not None, "非表示ボタンが見えていない"
+    return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+
+
+def press_mouse(page: Page) -> None:
+    page.mouse.down()
+    page.mouse.up()
+
+
+def press_repeatedly(page: Page, count: int, interval_ms: int = 120) -> None:
+    """ポインターを動かさずに、いまの位置を続けて押す"""
+    for _ in range(count):
+        press_mouse(page)
+        page.wait_for_timeout(interval_ms)
+
+
+def blocked_handles(env: Env) -> list[str]:
+    """ブロックされた人を、ブロックされた順に返す"""
+    return [str(e["user"]) for e in env.mock.events_of("block") if e["blocked"]]
+
+
 def notification(page: Page) -> str:
     return page.evaluate("() => document.getElementById('zombie-hunter-notification')?.textContent ?? ''")
 
@@ -264,7 +288,7 @@ def test_hide_button_following_cancel(env: Env) -> None:
     page.locator(CONFIRM_DIALOG).get_by_text("キャンセル").click()
     wait_until(lambda: env.zombie_ids() == [], 5, "リストから外れる")
     assert not env.mock.user("friend").blocked
-    assert page.locator("article").first.is_visible()
+    wait_until(lambda: page.locator("article").first.is_visible(), 3, "再表示される")
 
 
 def test_hide_button_following_confirm(env: Env) -> None:
@@ -666,7 +690,7 @@ def test_reload_waits_longer(env: Env) -> None:
     assert first >= 5 and second >= 15, env.mock.load_times
 
 
-# 画面が暗くなったか・確認画面が見えたかを、描画のたびに記録する
+# 画面が暗くなったか・確認画面が見えたか・スクロールバーが消えたかを、描画のたびに記録する
 RECORD_OVERLAYS = """() => {
   const opacity = (e) => {
     let value = 1;
@@ -677,9 +701,10 @@ RECORD_OVERLAYS = """() => {
     }
     return value;
   };
-  const record = { frames: 0, existing: 1, added: 0, menuFrames: 0, menu: 0 };
+  const record = { frames: 0, existing: 1, added: 0, menuFrames: 0, menu: 0, scrollLocked: false };
   globalThis.overlayRecord = record;
   const tick = () => {
+    record.scrollLocked ||= document.body.style.overflow === 'hidden';
     for (const e of document.querySelectorAll("[data-testid=mask], [data-slot=xds-modal-backdrop], [role=alertdialog], [role=dialog]")) {
       if (e.closest('[data-existing]')) { record.existing = Math.min(record.existing, opacity(e)); continue; }
       record.frames++;
@@ -696,9 +721,11 @@ RECORD_OVERLAYS = """() => {
 
 
 def test_block_does_not_flash(env: Env) -> None:
-    """非表示ボタンを押しても画面が暗くならず、メニューも確認画面も見えない。先に開いていた画面は隠さない"""
+    """非表示ボタンを押しても画面が暗くならず、メニューも確認画面も見えず、スクロールバーも消えない。先に開いていた画面は隠さない"""
     for u in users("zombie1", "zombie2"):
         env.mock.add(u)
+    # 普通は描画される前に閉じるので、処理が遅いときのように、しばらく出たままにする
+    env.mock.confirm_delay_ms = 200
     page = env.new_page()
     page.goto("https://x.com/home")
     page.locator("img.hide-button").first.wait_for()
@@ -715,13 +742,14 @@ def test_block_does_not_flash(env: Env) -> None:
     wait_until(lambda: env.mock.user("zombie1").blocked, 5, "ブロックされる")
     pause(1)
     record = page.evaluate("() => globalThis.overlayRecord")
-    assert record["frames"] > 0, "確認画面が出ていない"
-    assert record["added"] == 0 and record["existing"] == 1, record
-    # 旧UIのメニューは、描画される前に閉じることもある
-    assert record["menu"] == 0 and (record["menuFrames"] > 0 or env.mock.mode == "old"), record
+    # 本物の新UIは遅らせられないので、描画される前に閉じることがある
+    if env.mock.events_of("menuOpened"):
+        assert record["frames"] > 0, "確認画面が出ていない"
+        assert record["menuFrames"] > 0 or env.mock.mode == "old", "メニューが出ていない"
+    assert record["added"] == 0 and record["existing"] == 1 and record["menu"] == 0, record
+    assert not record["scrollLocked"], "スクロールバーが一瞬消えた"
     # 後片付けされ、次に開く確認画面は普通に見える
-    assert page.locator("[data-zombie-hunter-keep]").count() == 0
-    assert page.locator("head style", has_text="opacity: 0 !important").count() == 0
+    assert page.locator("[data-zombie-hunter-hidden]").count() == 0
 
 
 def test_double_click_hide_button(env: Env) -> None:
@@ -744,18 +772,15 @@ def test_click_through_hidden_overlay(env: Env) -> None:
     """隠している背景は画面全体を覆うが、その間に別のポストのボタンを押しても無視されない"""
     for u in users("zombie1", "zombie2", "zombie3"):
         env.mock.add(u)
+    env.mock.confirm_delay_ms = 500
     page = env.new_page()
     page.goto("https://x.com/home")
     page.locator("img.hide-button").nth(2).wait_for()
     page.locator("img.hide-button").first.click()
-    page.wait_for_selector("[data-testid=mask], [data-slot=xds-modal-backdrop]", state="attached")
-    # 前のポストが消えて位置がずれるので、いまの位置を調べて本物のマウスで押す
-    x, y = page.evaluate("""() => {
-      const button = [...document.querySelectorAll('img.hide-button')].filter((e) => e.getClientRects().length).at(-1);
-      const box = button.getBoundingClientRect();
-      return [box.x + box.width / 2, box.y + box.height / 2];
-    }""")
-    page.mouse.click(x, y)
+    # 前のポストが消えて位置がずれるので、並び直した後の位置を調べて押す
+    page.wait_for_timeout(100)
+    page.mouse.move(*button_center(page, 1))
+    press_mouse(page)
     wait_until(lambda: env.mock.user("zombie1").blocked and env.mock.user("zombie3").blocked, 8, "両方ブロックされる")
     assert sorted(env.zombie_ids()) == ["@zombie1", "@zombie3"]
 
@@ -770,6 +795,192 @@ def test_hide_two_posts_quickly(env: Env) -> None:
     page.evaluate("() => document.querySelectorAll('img.hide-button').forEach((b, i) => setTimeout(() => b.click(), i * 150))")
     wait_until(lambda: env.mock.user("zombie1").blocked and env.mock.user("zombie2").blocked, 8, "両方ブロックされる")
     assert sorted(env.zombie_ids()) == ["@zombie1", "@zombie2"]
+
+
+def test_hide_in_a_row(env: Env) -> None:
+    """ポインターを動かさずに続けて押すと、1回につき1人ずつ消えてブロックされる。少しずれてもポストを開かない"""
+    people = [MockUser(f"user{i:02}", f"{i}人目", str(5000 + i), reposted=i % 3 == 1) for i in range(26)]
+    for u in people:
+        env.mock.add(u)
+    page = env.new_page()
+    page.goto("https://x.com/home")
+    page.locator("img.hide-button").nth(3).wait_for()
+    pressed, rest = people[:20], people[20:]
+    page.mouse.move(*button_center(page, 0))
+    press_repeatedly(page, len(pressed))
+    wait_until(lambda: all(u.blocked for u in pressed), 10, "全員ブロックされる")
+    pause(1)
+    assert blocked_handles(env) == [u.handle for u in pressed]
+    assert sorted(env.zombie_ids()) == [f"@{u.handle}" for u in pressed]
+    assert shown_authors(page)[0] == rest[0].handle, shown_authors(page)
+    assert page.url == "https://x.com/home" and notification(page) == "", (page.url, notification(page))
+
+
+def test_hide_in_a_row_ignores_other_content(env: Env) -> None:
+    """続けて押している途中でボタンのないものに当たっても、それを押したことにしない（X に渡すとポストなどが開く）"""
+    first, other, last = users("zombie1", "other", "zombie2")
+    other.menuless = True
+    for u in (first, other, last):
+        env.mock.add(u)
+    page = env.new_page()
+    page.goto("https://x.com/home")
+    page.locator("img.hide-button").nth(1).wait_for()
+    page.mouse.move(*button_center(page, 0))
+    press_repeatedly(page, 4)
+    pause(1)
+    assert blocked_handles(env) == ["zombie1"] and page.url == "https://x.com/home", page.url
+    # 少し経ってから押したときは、普通に開く
+    press_mouse(page)
+    wait_until(lambda: page.url.endswith(other.status_path), 3, "ポストが開く")
+
+
+def test_hide_in_a_row_does_not_answer_confirm(env: Env) -> None:
+    """続けて押している途中でフォロー中の人に当たっても、勢いで確認画面に答えたことにならない"""
+    zombie, friend, *rest = users("zombie1", "friend", "zombie2", "zombie3")
+    friend.following = True
+    for u in (zombie, friend, *rest):
+        env.mock.add(u)
+    page = env.new_page()
+    page.goto("https://x.com/home")
+    page.locator("img.hide-button").nth(3).wait_for()
+    page.evaluate(RECORD_OVERLAYS)
+    page.mouse.move(*button_center(page, 0))
+    press_repeatedly(page, 5)
+    pause(0.5)
+    record = page.evaluate("() => globalThis.overlayRecord")
+    assert record["added"] == 1 and record["menu"] == 0, f"確認画面が見えない: {record}"
+    assert blocked_handles(env) == ["zombie1"]
+    page.locator(CONFIRM_DIALOG).get_by_text("キャンセル").click()
+    wait_until(lambda: env.zombie_ids() == ["@zombie1"], 5, "リストから外れる")
+    wait_until(lambda: "friend" in shown_authors(page), 3, "再表示される")
+    assert not friend.blocked and page.evaluate("() => document.body.style.overflow") == ""
+
+
+def test_open_post_right_after_hide(env: Env) -> None:
+    """ボタンを押した直後に別のポストを押したら、ブロックしてから開く（1.7 は先に開いてしまい、ブロックできなかった）"""
+    for u in users("zombie1", "friend1", "friend2", "friend3"):
+        env.mock.add(u)
+    env.mock.menu_load_ms = env.mock.confirm_delay_ms = 300
+    page = env.new_page()
+    page.goto("https://x.com/home")
+    page.locator("img.hide-button").nth(3).wait_for()
+    text = page.get_by_text("ゾンビのポスト").nth(1).bounding_box()
+    assert text is not None
+    page.mouse.move(*button_center(page, 0))
+    press_mouse(page)
+    page.mouse.move(text["x"] + 5, text["y"] + text["height"] / 2)
+    press_mouse(page)
+    wait_until(lambda: "/status/" in page.url, 5, "押したポストが開く")
+    wait_until(lambda: env.mock.user("zombie1").blocked, 3, "ブロックされる")
+    pause(1)
+    assert blocked_handles(env) == ["zombie1"] and notification(page) == "", notification(page)
+    assert page.url.split("/")[3].startswith("friend"), page.url
+
+
+def test_scroll_right_after_hide(env: Env) -> None:
+    """押した直後に大きくスクロールしても、ブロックが終わるまでページを動かさない（新UIは画面の外のポストを取り除くので、メニューが閉じてしまう）"""
+    for u in users(*(f"zombie{i}" for i in range(1, 31))):
+        env.mock.add(u)
+    env.mock.menu_load_ms = env.mock.confirm_delay_ms = 400
+    page = env.new_page()
+    page.goto("https://x.com/home")
+    page.locator("img.hide-button").nth(3).wait_for()
+    page.evaluate(RECORD_OVERLAYS)
+    page.mouse.move(*button_center(page, 0))
+    press_mouse(page)
+    page.wait_for_timeout(100)
+    for _ in range(5):
+        page.mouse.wheel(0, 500)
+        page.wait_for_timeout(20)
+    # 本物の新UIは遅らせられないので、スクロールする前にブロックし終えている
+    if env.mock.events_of("menuOpened"):
+        assert page.evaluate("() => scrollY") == 0, "ブロックする前にスクロールした"
+    wait_until(lambda: blocked_handles(env) == ["zombie1"], 5, "ブロックされる")
+    pause(0.5)
+    assert notification(page) == "" and not page.evaluate("() => globalThis.overlayRecord.scrollLocked")
+    before: float = page.evaluate("() => scrollY")
+    page.mouse.wheel(0, 300)
+    wait_until(lambda: page.evaluate("() => scrollY") > before, 3, "ブロックした後はスクロールできる")
+
+
+def test_failure_message_disappears(env: Env) -> None:
+    """ブロックできなかったときの赤い表示は、しばらくすると消える（1.7 は残り続けた）"""
+    for u in users("zombie1", "zombie2"):
+        env.mock.add(u)
+    page = env.new_page()
+    page.goto("https://x.com/home")
+    page.locator("img.hide-button").nth(1).wait_for()
+    # メニューを開くボタンを見つけられないようにする
+    page.evaluate("""() => document.querySelectorAll('[data-testid=caret], button[aria-haspopup=menu]').forEach((b) => {
+      b.removeAttribute('data-testid');
+      b.removeAttribute('aria-haspopup');
+    })""")
+    page.locator("img.hide-button").first.click()
+    wait_until(lambda: "@zombie1 をブロックできませんでした" in notification(page), 3, "失敗の表示")
+    assert env.zombie_ids() == ["@zombie1"]
+    wait_until(lambda: notification(page) == "", 8, "表示が消える")
+
+
+def test_hide_after_extension_update(env: Env) -> None:
+    """拡張機能を更新した後の、開いたままのページで押したら、再読み込みを促すだけで何もしない（リストに残せないため）"""
+    for u in users("zombie1", "zombie2"):
+        env.mock.add(u)
+    page = env.new_page()
+    page.goto("https://x.com/home")
+    page.locator("img.hide-button").nth(1).wait_for()
+    # 拡張機能のページも閉じるので、待機に使うページを替える
+    _pump[:] = [page]
+    env.storage_page().evaluate("() => setTimeout(() => chrome.runtime.reload(), 0)")
+    pause(1.5)
+    page.locator("img.hide-button").first.click()
+    wait_until(lambda: "再読み込みしてください" in notification(page), 3, "再読み込みを促す表示")
+    pause(1)
+    assert not env.mock.user("zombie1").blocked and shown_authors(page) == ["zombie1", "zombie2"]
+
+
+def test_hide_reply_keeps_focus(env: Env) -> None:
+    """ポストのページで返信を隠しても、元のポストの投稿者にフォーカスが移らない（プロフィールの吹き出しが開いてしまう）"""
+    for u in users("zombie1", "zombie2"):
+        env.mock.add(u)
+    page = env.new_page()
+    page.goto(f"https://x.com{env.mock.root.status_path}")
+    page.locator("img.hide-button").nth(2).wait_for()
+    if env.mock.mode == "new":
+        # 新UIは、ページを開いて少し経つと、元のポストにフォーカスを移す
+        wait_until(lambda: page.evaluate("() => document.activeElement !== document.body"), 5, "最初のフォーカス")
+    page.mouse.move(*button_center(page, 1))
+    press_repeatedly(page, 2)
+    wait_until(lambda: blocked_handles(env) == ["zombie1", "zombie2"], 5, "2人ともブロックされる")
+    pause(1)
+    assert page.evaluate("() => document.activeElement === document.body"), \
+        page.evaluate("() => document.activeElement.outerHTML.slice(0, 200)")
+    assert shown_authors(page) == [env.mock.root.handle]
+
+
+def test_hide_on_large_page(env: Env) -> None:
+    """要素の多いページでも固まらない（ページ全体に効くスタイルを足して隠すと、本物の旧UIでは1回につき5秒ほど固まる）"""
+    for u in users("zombie1", "zombie2"):
+        env.mock.add(u)
+    page = env.new_page()
+    page.goto("https://x.com/home")
+    page.locator("img.hide-button").nth(1).wait_for()
+    page.evaluate("""() => {
+      const root = document.body.appendChild(document.createElement('div'));
+      for (let i = 0; i < 300; i++) {
+        let parent = root;
+        for (let depth = 0; depth < 30; depth++) parent = parent.appendChild(document.createElement('div'));
+      }
+    }""")
+    pause(1)
+    page.evaluate("""() => {
+      const durations = globalThis.longTasks = [];
+      new PerformanceObserver((list) => durations.push(...list.getEntries().map((e) => e.duration))).observe({ type: 'longtask' });
+    }""")
+    page.locator("img.hide-button").first.click(timeout=20000)
+    wait_until(lambda: env.mock.user("zombie1").blocked, 10, "ブロックされる")
+    pause(1.5)
+    durations: list[float] = page.evaluate("() => globalThis.longTasks")
+    assert max(durations, default=0) < 600, f"固まった時間（ミリ秒）: {durations}"
 
 
 def test_hide_with_slow_storage(env: Env) -> None:
@@ -923,6 +1134,15 @@ TESTS: dict[Screen, list[Test]] = {
         test_double_click_hide_button,
         test_click_through_hidden_overlay,
         test_hide_two_posts_quickly,
+        test_hide_in_a_row,
+        test_hide_in_a_row_ignores_other_content,
+        test_hide_in_a_row_does_not_answer_confirm,
+        test_open_post_right_after_hide,
+        test_scroll_right_after_hide,
+        test_failure_message_disappears,
+        test_hide_after_extension_update,
+        test_hide_reply_keeps_focus,
+        test_hide_on_large_page,
         test_hide_with_slow_storage,
         test_hide_in_two_tabs,
         test_popup_trash_removes_then_unblocks,
@@ -951,14 +1171,24 @@ TESTS: dict[Screen, list[Test]] = {
         test_double_click_hide_button,
         test_click_through_hidden_overlay,
         test_hide_two_posts_quickly,
+        test_hide_in_a_row,
+        test_hide_in_a_row_ignores_other_content,
+        test_hide_in_a_row_does_not_answer_confirm,
+        test_open_post_right_after_hide,
+        test_scroll_right_after_hide,
+        test_failure_message_disappears,
+        test_hide_reply_keeps_focus,
+        test_hide_on_large_page,
         test_hide_with_slow_storage,
         test_hide_in_two_tabs,
         test_popup_trash_removes_then_unblocks,
         test_trash_does_not_block_unblocked_user,
     ],
 }
-# X の画面に関係しないか、本物の新UIでは時間がかかりすぎるもの
+# X の画面に関係しないか、本物の新UIでは再現できないか、時間がかかりすぎるもの
 MOCK_ONLY: tuple[Test, ...] = (
+    test_hide_in_a_row_ignores_other_content,
+    test_hide_after_extension_update,
     test_all_purge_stops_after_skips,
     test_popup_clear_all,
     test_popup_escapes_html,

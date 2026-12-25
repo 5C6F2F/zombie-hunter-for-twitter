@@ -9,11 +9,14 @@ const backgroundColors: Readonly<Record<NotificationLevel, string>> = {
   error: "#F4212E",
 };
 
+// 読み終わるまで残しておく時間
+const temporaryDurationMs = 5000;
+
 /** 画面上部に処理の状況を表示する。前の表示は置き換える */
 export function showNotification(
   message: string,
   level: NotificationLevel = "info",
-): void {
+): HTMLElement {
   removeNotification();
 
   const notification = document.createElement("div");
@@ -36,6 +39,16 @@ export function showNotification(
   notification.style.whiteSpace = "pre-wrap";
 
   document.body.appendChild(notification);
+  return notification;
+}
+
+/** しばらくすると自動で消える表示。ふだんの閲覧中に出すもの（作業用のタブの結果は、後から見られるよう残す） */
+export function showTemporaryNotification(
+  message: string,
+  level: NotificationLevel,
+): void {
+  const notification = showNotification(message, level);
+  setTimeout(() => notification.remove(), temporaryDurationMs);
 }
 
 /** 残り秒数を表示しながら待つ */

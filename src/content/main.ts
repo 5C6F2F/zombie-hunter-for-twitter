@@ -20,6 +20,7 @@ import {
   moveZombieToEndInStorage,
   removeZombieFromStorage,
 } from "../storage/zombieStorage.ts";
+import { listenToPointer } from "./button/pointer.ts";
 import { addZombieButtons } from "./button/zombieButtons.ts";
 import { hideZombies } from "./hideZombies.ts";
 import { showCountdown, showNotification } from "./notification.ts";
@@ -299,14 +300,33 @@ async function runTask(task: Task, zombies: ZombiesMap): Promise<void> {
   }
 }
 
+/** ページの内容が変わるたびに、次に描画される前に run を呼ぶ。返した関数で止める */
+function runOnChange(run: () => void): () => void {
+  let isScheduled = false;
+  const observer = new MutationObserver(() => {
+    if (isScheduled) {
+      return;
+    }
+    isScheduled = true;
+    requestAnimationFrame(() => {
+      isScheduled = false;
+      run();
+    });
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+  return () => observer.disconnect();
+}
+
 /** 拡張機能の更新・無効化後に古いスクリプトが動き続けてエラーを出さないよう、繰り返し処理を止める */
 function startIntervals(
   tasks: ReadonlyArray<{ readonly run: () => unknown; readonly ms: number }>,
+  onStop: () => void,
 ): void {
   const handles: number[] = [];
   const stopIfInvalidated = (error: unknown): void => {
     if (chrome.runtime?.id === undefined) {
       handles.forEach(clearInterval);
+      onStop();
       return;
     }
     console.error(error);
@@ -341,11 +361,14 @@ function startIntervals(
     await runTask(task, zombies);
   }
 
+  listenToPointer(zombies);
+  // 続けて押している間に出てきたポストにも、すぐにボタンを付ける
+  const stopAddingButtons = runOnChange(() => addZombieButtons(settings));
   startIntervals([
-    { run: () => addZombieButtons(zombies, settings), ms: 500 },
+    { run: () => addZombieButtons(settings), ms: 500 },
     { run: () => hideZombies(zombies), ms: 50 },
     { run: () => restoreUsers(zombies), ms: 500 },
-  ]);
+  ], stopAddingButtons);
 })().catch((error: unknown) => {
   console.error("[Zombie Hunter for Twitter]", error);
 });

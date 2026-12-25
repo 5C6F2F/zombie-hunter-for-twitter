@@ -20,11 +20,10 @@ export function pressEscape(target: Element | Document = document): void {
   );
 }
 
-/** find() が値を返すまで待つ。timeoutMs を過ぎたら null */
-export async function waitFor<T>(
+async function poll<T>(
   find: () => T | null | undefined,
   timeoutMs: number,
-  intervalMs = 50,
+  waitNext: () => Promise<void>,
 ): Promise<T | null> {
   const deadline = Date.now() + timeoutMs;
   while (true) {
@@ -35,9 +34,51 @@ export async function waitFor<T>(
     if (Date.now() >= deadline) {
       return null;
     }
-    await sleep(intervalMs);
+    await waitNext();
   }
 }
+
+/** find() が値を返すまで、一定の間隔で調べながら待つ。timeoutMs を過ぎたら null */
+export const waitFor = <T>(
+  find: () => T | null | undefined,
+  timeoutMs: number,
+  intervalMs = 50,
+): Promise<T | null> => poll(find, timeoutMs, () => sleep(intervalMs));
+
+/** ページの内容が変わるまで待つ。見え方だけが変わることもあるので、変わらなくても少し待ったら戻る */
+const nextChange = (): Promise<void> =>
+  new Promise((resolve) => {
+    const finish = (): void => {
+      observer.disconnect();
+      clearTimeout(timer);
+      resolve();
+    };
+    const observer = new MutationObserver(finish);
+    const timer = setTimeout(finish, 50);
+    observer.observe(document, {
+      attributes: true,
+      childList: true,
+      subtree: true,
+    });
+  });
+
+/**
+ * find() が値を返すまで待つ。timeoutMs を過ぎたら null。
+ * ページの内容が変わった直後、描画されるより前に調べるので、X のメニューや確認画面を待ち時間なしで操作できる。
+ */
+export const waitForChange = <T>(
+  find: () => T | null | undefined,
+  timeoutMs: number,
+): Promise<T | null> => poll(find, timeoutMs, nextChange);
+
+/** 次に描画されるまで待つ。タブが隠れていると描画されないので、その場合も少し待ったら戻る */
+export const nextPaint = (): Promise<void> =>
+  Promise.race([
+    new Promise<void>((resolve) =>
+      requestAnimationFrame(() => setTimeout(resolve, 0))
+    ),
+    sleep(50),
+  ]);
 
 export const waitForElement = <T extends Element = HTMLElement>(
   parent: ParentNode,
@@ -87,8 +128,7 @@ export async function press(
 ): Promise<void> {
   dispatchPointer(element, "pointerdown");
   dispatchPointer(element, "mousedown");
-  await sleep(100);
-  const openedByPress = isOpened();
+  const openedByPress = await waitForChange(() => isOpened() || null, 100);
   dispatchPointer(element, "pointerup");
   dispatchPointer(element, "mouseup");
   if (!openedByPress) {
@@ -96,5 +136,5 @@ export async function press(
     return;
   }
   // 離した直後のクリックも、押したときのものとみなされて無視される
-  await sleep(50);
+  await sleep(0);
 }

@@ -6,11 +6,16 @@
 X が変わったかどうかは、同じテストを本物の新UIで動かす `e2e.py --real` で分かる。違いが見つかったら、ここにも反映する。
 特に次の動きは、拡張機能が動かなくなる原因になったので変えないこと。
 - メニューは mousedown で開き、ボタンを離す（pointerup が届く）まで項目へのクリックを無視する
+- メニューを開いている間は、画面全体を透明な背景が覆い、項目以外の場所を押すとメニューが閉じる（旧UIも同じ）
 - ページを開いて最初の1回は、空のメニューが先に出て、項目が後から入る
 - 一覧は行の高さを測って並べ、高さが 0 になった行は測り直さない（隠しただけでは隙間が残る）
 - ブロックした人のポストは、一覧では行の中身が消え、ポストのページの返信では文言に置き換わる（本体のポストは残る）
 - 報告が受け付けられないと、選択肢が消えて「エラー」と「OK」だけになる
 - 処理が遅いと、対象のポストだけを先に表示し、会話全体の用意ができると作り直す（rebuild）
+- メニューや確認画面を開いている間は、body に overflow: hidden を付けてスクロールを止める（スクロールバーも消える）
+- 確認画面で「ブロック」を押すと、サーバーの応答を待たずに、フェードアウトもせずに閉じる（旧UIも同じ）
+- 確認画面を閉じると、メニューを開く前にフォーカスがあった要素（ポストのページでは本体のポスト）へフォーカスを戻す
+- 一覧のポストのボタンやリンク以外の場所を押すと、再読み込みせずにそのポストのページへ移る（旧UIも同じ）
 """
 import html
 import json
@@ -48,6 +53,10 @@ class MockUser:
     old_handle: str | None = None
     # 編集されたポスト。本体の時刻のリンクが編集履歴（/status/{番号}/history）になる
     edited: bool = False
+    # 模擬ページだけ: 「リポストしました」の見出しが付き、ポストのボタンがその分だけ下にずれる
+    reposted: bool = False
+    # 模擬ページだけ: メニューを開くボタンがなく、非表示ボタンも付かない（一覧に挟まる、ポストではないものの再現）
+    menuless: bool = False
 
     @property
     def registered_handle(self) -> str:
@@ -64,6 +73,8 @@ class MockUser:
 
 # 自分がブロックした人の返信は、本体のポスト以外ではこの文言に置き換わる
 BLOCKED_REPLY = "このポストは表示できません。"
+
+REPOSTED = '<div class="reposted">フォロー中の人さんがリポストしました</div>'
 
 BLANK_PAGE = "<!DOCTYPE html><html><head></head><body></body></html>"
 LOAD_ERROR: dict[Mode, str] = {
@@ -99,6 +110,8 @@ class MockX:
     rebuild: Literal["menuOpened", "unblocked"] | None = None
     # 模擬ページの新UI: ページを開いて最初にメニューを開いたとき、項目が入るまでの時間
     menu_load_ms: int = 200
+    # 模擬ページだけ: 確認画面が出てから、ボタンが使えるようになるまでの時間（処理が遅いときの再現）
+    confirm_delay_ms: int = 0
     # スレッドに並べる他の人の数
     thread_size: int = 20
     events: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
@@ -183,9 +196,9 @@ class MockX:
         if self.focal_delay_ms:
             focal = f'<template id="late-focal">{focal}</template>'
         replies = self._list(others, hide_blocked=True)
-        content = f"{self._list(parents)}<section>{focal}</section>{replies}"
+        content = f'{self._list(parents)}<section tabindex="-1">{focal}</section>{replies}'
         if self.mode == "new" and self.rebuild:
-            content = f'<section>{focal}</section><template id="conversation">{content}</template>'
+            content = f'<section tabindex="-1">{focal}</section><template id="conversation">{content}</template>'
         return self._page(self._main(content), user, [*parents, user, *others])
 
     # ---- HTML ----
@@ -207,6 +220,7 @@ class MockX:
             "focalDelayMs": self.focal_delay_ms,
             "rebuild": self.rebuild,
             "menuLoadMs": self.menu_load_ms,
+            "confirmDelayMs": self.confirm_delay_ms,
             "reasons": self.reasons,
             "rateLimits": self.rate_limits,
         }
@@ -216,6 +230,7 @@ class MockX:
 [role=menuitem],[role=radio],button{{display:block;padding:4px;cursor:pointer}}
 .shade{{position:fixed;inset:0;background:rgba(0,0,0,.4);transition:opacity .15s}} [data-closing] .shade{{opacity:0}}
 main ul{{position:relative;list-style:none;margin:0;padding:0}} main li{{position:absolute;top:0;left:0;width:100%}}
+.menu-backdrop{{position:fixed;inset:0}} .reposted{{height:20px}}
 .post-head{{display:flex;justify-content:space-between}} .menu-wrap{{display:flex;align-items:center;gap:4px}}</style></head>
 <body>{body}<div id="layers"><div></div></div><script type="application/json" id="mock-state">{json.dumps(state, ensure_ascii=False).replace("</", "<\\/")}</script>
 <script>{MOCK_JS}</script></body></html>"""
@@ -247,14 +262,14 @@ main ul{{position:relative;list-style:none;margin:0;padding:0}} main li{{positio
         pid = f"p-{u.handle}"
         time_link = u.time_link if focal else u.status_path
         inner = f"""<article{'' if focal else ' role="none"'} class="post">
-  <div class="post-head">
+  {REPOSTED if u.reposted else ''}<div class="post-head">
     <div id="{pid}-author">
       <div data-post-avatar="true"><a href="/{u.handle}" tabindex="-1"><img alt="@{u.handle}" width="20" height="20"></a></div>
       <span><a href="/{u.handle}"><div dir="auto">{html.escape(u.name)}</div></a></span>
       <span><a href="/{u.handle}" tabindex="-1"><span dir="ltr">@{u.handle}</span></a></span>
       <a id="{pid}-time" href="{time_link}">12月16日</a>
     </div>
-    <div class="menu-wrap"><button data-slot="xds-menu-trigger" aria-haspopup="menu" aria-expanded="false" aria-label="もっと見る" type="button" data-mock-user="{u.handle}">…</button></div>
+    <div class="menu-wrap">{'' if u.menuless else f'<button data-slot="xds-menu-trigger" aria-haspopup="menu" aria-expanded="false" aria-label="もっと見る" type="button" data-mock-user="{u.handle}">…</button>'}</div>
   </div>
   <div dir="auto" lang="ja"><span id="{pid}-text">{html.escape(u.text)}</span></div>
   <div role="group" aria-label="0件の返信"><div data-engagement-action="retweet"><button aria-haspopup="menu" data-slot="xds-menu-trigger" aria-label="0件のリポスト。リポストする">0</button></div></div>
@@ -266,13 +281,13 @@ main ul{{position:relative;list-style:none;margin:0;padding:0}} main li{{positio
     @staticmethod
     def _old_post(u: MockUser) -> str:
         return f"""<article data-testid="tweet" role="article" tabindex="0">
-  <div class="post-head">
+  {REPOSTED if u.reposted else ''}<div class="post-head">
     <div data-testid="User-Name">
       <div><a href="/{u.handle}" role="link"><div><span>{html.escape(u.name)}</span></div></a></div>
       <div><a href="/{u.handle}" role="link" tabindex="-1"><div dir="ltr"><span>@{u.handle}</span></div></a>
       <a href="{u.time_link}"><time datetime="2026-12-16T00:00:00.000Z">12月16日</time></a></div>
     </div>
-    <div><div class="menu-wrap"><button data-testid="caret" aria-haspopup="menu" aria-label="もっと見る" data-mock-user="{u.handle}">…</button></div></div>
+    <div><div class="menu-wrap">{'' if u.menuless else f'<button data-testid="caret" aria-haspopup="menu" aria-label="もっと見る" data-mock-user="{u.handle}">…</button>'}</div></div>
   </div>
   <div data-testid="tweetText" lang="ja" dir="auto">{html.escape(u.text)}</div>
   <div role="group"><button data-testid="retweet">0</button></div>
@@ -285,7 +300,8 @@ MOCK_JS = r"""
   const isNew = S.mode === 'new';
   const send = (type, data) => fetch('/__mock/event', { method: 'POST', body: JSON.stringify({ type, ...data }), keepalive: true });
   const el = (html) => { const t = document.createElement('template'); t.innerHTML = html.trim(); return t.content.firstElementChild; };
-  let menu = null, menuButton = null;
+  let menu = null, menuButton = null, focusedBeforeMenu = null;
+  const lockScroll = (locked) => { if (isNew) document.body.style.overflow = locked ? 'hidden' : ''; };
 
   // 実際の X は、ID が変わっていれば URL を今の ID に書き換える。
   // 旧UIでパラメーターが残るかは未確認なので、消える（拡張機能にとって不利な）動きにしておく
@@ -310,6 +326,7 @@ MOCK_JS = r"""
     if (late) setTimeout(() => late.replaceWith(late.content), S.focalDelayMs);
   };
   if (isNew) document.querySelectorAll('main ul').forEach(layoutRows);
+  if (isNew) document.querySelector('main > section')?.focus();
   showLateFocal();
   // 先に出ていたポストは要素ごと入れ替わり、そのメニューも消える
   function rebuild() {
@@ -321,13 +338,15 @@ MOCK_JS = r"""
     send('rebuilt', {});
   }
 
-  // 確認画面と、周りを暗くする背景。どちらのUIも閉じるときにフェードアウトする
+  // 確認画面と、周りを暗くする背景。キャンセルしたときはフェードアウトする
   function openConfirm(inner) {
     const root = el(isNew
       ? `<div data-base-ui-portal><div><div class="shade" data-slot="xds-modal-backdrop"></div></div><div data-slot="xds-modal-viewport"><div data-slot="xds-modal-surface" role="dialog">${inner}</div></div></div>`
       : `<div><div><div class="shade" data-testid="mask"></div><div role="alertdialog"><div data-testid="confirmationSheetDialog">${inner}</div></div></div></div>`);
     (isNew ? document.body : document.getElementById('layers')).appendChild(root);
-    return { root, close: () => { root.toggleAttribute('data-closing', true); setTimeout(() => root.remove(), 150); } };
+    lockScroll(true);
+    const remove = () => { root.remove(); lockScroll(false); };
+    return { root, remove, close: () => { root.toggleAttribute('data-closing', true); setTimeout(remove, 150); } };
   }
 
   // 新UIは、ブロックした人のポストを自分で消す。ポストのページの返信は文言に置き換える
@@ -336,7 +355,11 @@ MOCK_JS = r"""
     if (S.blockedReply) post?.replaceWith(el(S.blockedReply)); else post?.closest('li').replaceChildren();
   }
 
-  const closeMenu = () => { menu?.remove(); menu = null; menuButton?.setAttribute('aria-expanded', 'false'); menuButton = null; };
+  const closeMenu = () => {
+    if (menu) lockScroll(false);
+    menu?.closest('[data-base-ui-portal], #layers > div').remove();
+    menu = null; menuButton?.setAttribute('aria-expanded', 'false'); menuButton = null;
+  };
   const user = (h) => S.users[h.toLowerCase()];
 
   // 新UIのメニューは、ボタンを押してから離すまでと、離した直後のクリックを無視する
@@ -383,7 +406,11 @@ MOCK_JS = r"""
     closeMenu();
     menuButton = button;
     button.setAttribute('aria-expanded', 'true');
-    const opened = menu = el(`<div role="menu"${isNew ? ' data-slot="xds-menu-content"' : ''}></div>`);
+    focusedBeforeMenu = document.activeElement;
+    const root = el(isNew
+      ? '<div data-base-ui-portal><div role="presentation" data-base-ui-inert class="menu-backdrop"></div><div><div role="menu" data-slot="xds-menu-content"></div></div></div>'
+      : '<div><div class="menu-backdrop"></div><div><div role="menu"></div></div></div>');
+    const opened = menu = root.querySelector('[role=menu]');
     const fill = () => { itemsLoaded = true; opened.replaceChildren(el(menuItems(h, u))); };
     if (itemsLoaded) fill();
     else { opened.append(el('<div aria-hidden="true">…</div>')); setTimeout(fill, S.menuLoadMs); }
@@ -404,9 +431,12 @@ MOCK_JS = r"""
       if (act === 'follow') { closeMenu(); send('follow', { user: h }); }
       if (act === 'report') { closeMenu(); openReport(h); }
     });
-    document.body.appendChild(menu);
+    (isNew ? document.body : document.getElementById('layers')).appendChild(root);
+    lockScroll(true);
     send('menuOpened', { user: h });
   }
+  // メニューの外を押すと閉じる。背景が覆っているので、下にあるものは押せない
+  document.addEventListener(isNew ? 'pointerdown' : 'click', (e) => { if (e.target.closest?.('.menu-backdrop')) closeMenu(); });
 
   // 新UI: mousedown で開閉する（Base UI 想定）、旧UI: click で開閉する
   document.addEventListener(isNew ? 'mousedown' : 'click', (e) => {
@@ -415,6 +445,13 @@ MOCK_JS = r"""
     if (isNew && e.target.closest?.('[data-href]') && !e.target.closest('button, a, [role=button], [role=link]')) send('preload', {});
     if (!button) return;
     if (menu && menuButton === button) closeMenu(); else openMenu(button);
+  });
+  document.addEventListener('click', (e) => {
+    const post = e.target.closest?.(isNew ? '[data-href]' : 'article[data-testid=tweet]');
+    if (!post || e.target.closest('button, a, [role=button]')) return;
+    closeMenu();
+    history.pushState(null, '', post.querySelector('a[href*="/status/"]').getAttribute('href'));
+    document.querySelector('main').replaceChildren(post);
   });
   // 実際の X と同じく、Escape はメニューを閉じ、メニューがなければ一番上の画面を閉じる
   document.addEventListener('keydown', (e) => {
@@ -425,17 +462,29 @@ MOCK_JS = r"""
     if (top) { (top.closest('[data-base-ui-portal], #layers > div') ?? top).remove(); send('dialogClosed', {}); }
   });
 
+  // フォーカスを受け取れない要素なら、その中の最初のリンクに移る
+  function returnFocus() {
+    const target = focusedBeforeMenu;
+    if (!target?.isConnected || target === document.body) return;
+    (target.tabIndex >= 0 ? target : target.querySelector('a[href], button'))?.focus({ preventScroll: true });
+  }
+
   function openBlockConfirm(h) {
     const u = user(h), unblocking = u.blocked;
     const label = unblocking ? 'ブロック解除' : 'ブロック';
     const ok = isNew ? `<button type="button">${label}</button>` : `<button data-testid="confirmationSheetConfirm">${label}</button>`;
-    const { root, close } = openConfirm(`<p>@${h}さんを${label}しますか？</p>${ok}<button type="button" data-cancel>キャンセル</button>`);
+    const { root, remove, close } = openConfirm(`<p>@${h}さんを${label}しますか？</p>${ok}<button type="button" data-cancel>キャンセル</button>`);
+    const okButton = root.querySelector('button');
+    if (S.confirmDelayMs > 0) {
+      okButton.remove();
+      setTimeout(() => root.querySelector('p').after(okButton), S.confirmDelayMs);
+    }
     root.addEventListener('click', (e) => {
       if (e.target.closest('[data-cancel]')) { close(); send('blockCanceled', { user: h }); return; }
       if (e.target.tagName === 'BUTTON') {
-        u.blocked = !unblocking; close();
+        u.blocked = !unblocking; remove();
         const sent = send('block', { user: h, blocked: !unblocking });
-        if (isNew && !unblocking) dropBlockedPost(h);
+        if (isNew && !unblocking) { dropBlockedPost(h); returnFocus(); }
         // 旧UIは、フォロー中の人をブロックすると再読み込みされる
         if (!isNew && u.following && !unblocking) sent.then(() => location.reload());
       }

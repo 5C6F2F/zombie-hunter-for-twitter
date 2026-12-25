@@ -20,10 +20,10 @@ import {
   normalizedText,
   press,
   pressEscape,
-  waitFor,
+  waitForChange,
 } from "./lib.ts";
-import { withHiddenOverlays } from "./overlay.ts";
-import { findMenuButton } from "./post.ts";
+import { withHiddenConfirm } from "./overlay.ts";
+import { findMenuButton, isLegacyMenuButton } from "./post.ts";
 
 // 項目の読み込みには通信が要ることがある
 const menuItemsTimeoutMs = 5000;
@@ -53,7 +53,7 @@ export function findOpenMenu(): HTMLElement | null {
  * 新UIは、ページを開いて最初の1回は空のメニューを先に出し、項目を後から読み込む。
  */
 async function waitForMenuItems(): Promise<HTMLElement | null> {
-  const found = await waitFor<HTMLElement | "closed">(() => {
+  const found = await waitForChange<HTMLElement | "closed">(() => {
     const menu = findOpenMenu();
     if (!menu) {
       return "closed";
@@ -75,8 +75,12 @@ async function openMenuWith(
 ): Promise<Result<OpenedMenu, MenuError>> {
   // 描画が間に合わず開かないことがあるので2回まで試す
   for (let attempt = 0; attempt < 2; attempt++) {
-    await press(button, () => findOpenMenu() !== null);
-    if (await waitFor(findOpenMenu, 1500)) {
+    if (attempt === 0 && isLegacyMenuButton(button)) {
+      click(button);
+    } else {
+      await press(button, () => findOpenMenu() !== null);
+    }
+    if (await waitForChange(findOpenMenu, 1500)) {
       const menu = await waitForMenuItems();
       if (menu) {
         return success({ button, menu });
@@ -96,8 +100,11 @@ export async function closeMenu(
     return;
   }
   pressEscape(menu);
-  await sleep(200);
-  if (findOpenMenu()) {
+  const closed = await waitForChange(
+    () => findOpenMenu() === null || null,
+    200,
+  );
+  if (!closed) {
     click(button);
   }
 }
@@ -178,7 +185,7 @@ export async function setBlockStateFromMenu(
   opened: OpenedMenu,
   want: BlockState,
 ): Promise<Result<"changed" | "unchanged", BlockError>> {
-  const item = await waitFor(findBlockMenuItem, 1500);
+  const item = await waitForChange(findBlockMenuItem, 1500);
   if (!item) {
     await closeMenu(opened);
     return failure("BlockMenuItemNotFound");
@@ -188,9 +195,12 @@ export async function setBlockStateFromMenu(
     return success("unchanged");
   }
 
-  const confirmed = await withHiddenOverlays(async () => {
+  const confirmed = await withHiddenConfirm(async () => {
     click(item.element);
-    const confirm = await waitFor(() => findConfirmButton(item.state), 2000);
+    const confirm = await waitForChange(
+      () => findConfirmButton(item.state),
+      2000,
+    );
     if (confirm) {
       click(confirm);
     }
@@ -216,7 +226,7 @@ async function readBlockState(button: HTMLElement): Promise<BlockState | null> {
   if (!opened.isSuccess) {
     return null;
   }
-  const item = await waitFor(findBlockMenuItem, 1500);
+  const item = await waitForChange(findBlockMenuItem, 1500);
   await closeMenu(opened.value);
   return item?.state ?? null;
 }
