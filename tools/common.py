@@ -1,6 +1,7 @@
 """検証スクリプト共通の設定。"""
 import hashlib
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -27,6 +28,32 @@ def build_extension() -> None:
         return
     env = {**os.environ, "PATH": f"{DENO.parent}:{os.environ.get('PATH', '')}"}
     subprocess.run([str(DENO), "task", "build"], cwd=ROOT, check=True, env=env)
+
+
+def prepend_script(dist: Path, target: Path, script: str) -> Path:
+    """content script の前に script を実行するようにしたコピーを作る"""
+    shutil.copytree(dist, target)
+    main = target / "content" / "main.js"
+    main.write_text(f"{script}\n{main.read_text(encoding='utf-8')}", encoding="utf-8")
+    return target
+
+
+def speed_up(dist: Path, target: Path, speed: int = 10) -> Path:
+    """拡張機能の待ち時間と時計だけを speed 倍にしたコピーを作る（長く待つ動作や大人数の確認用）"""
+    return prepend_script(dist, target, f"""{{
+  const [wait, now, start] = [globalThis.setTimeout.bind(globalThis), Date.now.bind(Date), Date.now()];
+  globalThis.setTimeout = (run, ms = 0, ...args) => wait(run, ms / {speed}, ...args);
+  Date.now = () => start + (now() - start) * {speed};
+}}""")
+
+
+def shorten_countdown(dist: Path, target: Path, speed: int = 10) -> Path:
+    """「○秒後に…」と表示して待つ時間だけを speed 分の1にしたコピーを作る。X の画面を待つ時間は変えない"""
+    return prepend_script(dist, target, f"""{{
+  const wait = globalThis.setTimeout.bind(globalThis);
+  const isCounting = () => /\\d+秒後/.test(document.getElementById("zombie-hunter-notification")?.textContent ?? "");
+  globalThis.setTimeout = (run, ms = 0, ...args) => wait(run, isCounting() ? ms / {speed} : ms, ...args);
+}}""")
 
 
 def unpacked_extension_id(path: Path) -> str:

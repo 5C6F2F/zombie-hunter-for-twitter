@@ -2,15 +2,25 @@
 
 実際の X に通報・ブロックを送らずに拡張機能の動作を確かめるため、x.com へのリクエストをすべてこのページに差し替える。
 新UI（2026年11月以降の作り直し版）と旧UI（data-testid のある版）の DOM を、拡張機能が使う部分だけ再現する。
-新UIのメニュー・確認ダイアログ・報告画面は未確認なので推測で作っている（Base UI のメニューは mousedown で開く想定）。
+新UIの動きは、X が公開している新UIのプログラムを手元で動かして確かめたもの（2026-12-25 時点）に合わせている。
+X が変わったかどうかは、同じテストを本物の新UIで動かす `e2e.py --real` で分かる。違いが見つかったら、ここにも反映する。
+特に次の動きは、拡張機能が動かなくなる原因になったので変えないこと。
+- メニューは mousedown で開き、ボタンを離す（pointerup が届く）まで項目へのクリックを無視する
+- ページを開いて最初の1回は、空のメニューが先に出て、項目が後から入る
+- 一覧は行の高さを測って並べ、高さが 0 になった行は測り直さない（隠しただけでは隙間が残る）
+- ブロックした人のポストは、一覧では行の中身が消え、ポストのページの返信では文言に置き換わる（本体のポストは残る）
+- 報告が受け付けられないと、選択肢が消えて「エラー」と「OK」だけになる
+- 処理が遅いと、対象のポストだけを先に表示し、会話全体の用意ができると作り直す（rebuild）
 """
 import html
 import json
-from dataclasses import dataclass, field
+import time
+from dataclasses import dataclass, field, replace
 from typing import Literal
 from urllib.parse import urlparse
 
 Mode = Literal["new", "old"]
+PageLoad = Literal["ok", "blank", "error"]
 
 DEFAULT_REASONS = [
     "子どもの安全 未成年者の性的搾取",
@@ -32,60 +42,171 @@ class MockUser:
     blocked: bool = False
     following: bool = False
     unavailable: bool = False
+    # 表示できないときの文言（凍結・非公開など）。同じスレッドの他のポストと並べて、ポストの位置に表示する
+    tombstone: str | None = None
+    # ID を変更する前の名前。以前の URL を開いても、いまの ID で同じポストが表示される
+    old_handle: str | None = None
+    # 編集されたポスト。本体の時刻のリンクが編集履歴（/status/{番号}/history）になる
+    edited: bool = False
+
+    @property
+    def registered_handle(self) -> str:
+        return self.old_handle or self.handle
+
+    @property
+    def status_path(self) -> str:
+        return f"/{self.handle}/status/{self.status_id}"
+
+    @property
+    def time_link(self) -> str:
+        return f"{self.status_path}/history" if self.edited else self.status_path
+
+
+# 自分がブロックした人の返信は、本体のポスト以外ではこの文言に置き換わる
+BLOCKED_REPLY = "このポストは表示できません。"
+
+BLANK_PAGE = "<!DOCTYPE html><html><head></head><body></body></html>"
+LOAD_ERROR: dict[Mode, str] = {
+    "new": "<h2>問題が発生しました</h2><p>再読み込みしてみてください。問題が解決しない場合は、しばらくしてからやりなおしてください。</p><button>更新</button>",
+    "old": "問題が発生しました。再読み込みしてください。",
+}
+NOT_FOUND: dict[Mode, str] = {
+    "new": '<p>このページは存在しません。他のページを検索してみましょう。</p><a href="/search">検索</a>',
+    "old": "このポストは存在しません",
+}
+
+# ゾンビが返信している元のポスト。本文の文言を、ページの状態と取り違えないことも確かめる
+THREAD_ROOT = MockUser(
+    "viral_poster", "元のポストの人", "1",
+    text="問題が発生しました。このポストは存在しません。アカウントは凍結されています。",
+)
 
 
 @dataclass
 class MockX:
     mode: Mode
-    users: dict[str, MockUser] = field(default_factory=dict)
+    users: dict[str, MockUser] = field(default_factory=dict[str, MockUser])
+    # users の全員が返信している元のポスト
+    root: MockUser = field(default_factory=lambda: replace(THREAD_ROOT))
     reasons: list[str] = field(default_factory=lambda: list(DEFAULT_REASONS))
     rate_limits: int = 0
     load_errors: int = 0
-    events: list[dict[str, object]] = field(default_factory=list)
-    page_loads: list[str] = field(default_factory=list)
+    # 空のページを返す回数（アクセス制限などの再現）
+    blank_pages: int = 0
+    # 模擬ページだけ: 本体のポストを、返信より遅らせて表示する時間
+    focal_delay_ms: int = 0
+    # 新UI: 本体のポストだけを先に表示し、メニューを開いている間か、ブロックを解除した直後に全体を作り直す
+    rebuild: Literal["menuOpened", "unblocked"] | None = None
+    # 模擬ページの新UI: ページを開いて最初にメニューを開いたとき、項目が入るまでの時間
+    menu_load_ms: int = 200
+    # スレッドに並べる他の人の数
+    thread_size: int = 20
+    events: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+    # 最後に開いたページの結果
+    page_load: PageLoad = "ok"
+    page_loads: list[str] = field(default_factory=list[str])
+    load_times: list[float] = field(default_factory=list[float])
 
     def add(self, user: MockUser) -> None:
         self.users[user.handle.lower()] = user
 
+    @property
+    def everyone(self) -> list[MockUser]:
+        return [*self.users.values(), self.root]
+
     def user(self, handle: str) -> MockUser:
-        return self.users[handle.lstrip("@").lower()]
+        name = handle.lstrip("@").lower()
+        return next(u for u in self.everyone if u.handle.lower() == name)
 
     def events_of(self, kind: str) -> list[dict[str, object]]:
         return [e for e in self.events if e["type"] == kind]
 
+    def find_post(self, status_id: str) -> MockUser | None:
+        """実際の X と同じく、URL のユーザーIDが違ってもポスト番号で見つける"""
+        return next((u for u in self.everyone if u.status_id == status_id), None)
+
+    def listed_users(self) -> list[MockUser]:
+        """ポストの一覧に並べる人"""
+        return [u for u in self.users.values() if not u.unavailable and u.tombstone is None]
+
+    def thread_of(self, user: MockUser) -> list[MockUser]:
+        """user のポストを開いたとき、下に並べる他の人"""
+        listed = self.listed_users()
+        if user is self.root:
+            return listed[:self.thread_size]
+        order = list(self.users.values())
+        start = order.index(user) + 1
+        return [u for u in order[start:] + order[:start - 1] if u in listed][:self.thread_size]
+
     # ---- リクエスト処理 ----
 
-    def handle_event(self, body: str) -> None:
-        event: dict[str, object] = json.loads(body)
+    def record(self, event: dict[str, object]) -> None:
+        """操作を記録し、状態に反映する"""
         self.events.append(event)
         if event["type"] == "block":
             self.user(str(event["user"])).blocked = bool(event["blocked"])
         elif event["type"] == "rateLimited":
             self.rate_limits = max(0, self.rate_limits - 1)
 
-    def render(self, url: str) -> str:
+    def start_page_load(self, url: str) -> PageLoad:
+        """ページを開いたことを記録し、空のページや読み込みエラーにするかを決める"""
         self.page_loads.append(url)
-        path = urlparse(url).path.rstrip("/")
-        if self.load_errors > 0:
+        self.load_times.append(time.monotonic())
+        if self.blank_pages > 0:
+            self.blank_pages -= 1
+            self.page_load = "blank"
+        elif self.load_errors > 0:
             self.load_errors -= 1
-            return self._page("<main><div>問題が発生しました。再読み込みしてください。</div></main>", None)
-        parts = path.strip("/").split("/")
+            self.page_load = "error"
+        else:
+            self.page_load = "ok"
+        return self.page_load
+
+    def render(self, url: str) -> str:
+        page_load = self.start_page_load(url)
+        if page_load == "blank":
+            return BLANK_PAGE
+        if page_load == "error":
+            return self._page(f"<main><div>{LOAD_ERROR[self.mode]}</div></main>", None)
+        parts = urlparse(url).path.strip("/").split("/")
         if len(parts) == 3 and parts[1] == "status":
-            user = self.users.get(parts[0].lower())
+            user = self.find_post(parts[2])
             if user is None or user.unavailable:
-                return self._page("<main><div>このポストは存在しません</div></main>", None)
-            others = [u for u in self.users.values() if u is not user and not u.unavailable]
-            body = f"<main><section>{self._focal(user)}</section>{self._list(others)}</main>"
-            return self._page(body, user)
-        visible = [u for u in self.users.values() if not u.unavailable]
-        return self._page(f"<main>{self._list(visible)}</main>", None)
+                return self._page(f"<main><div>{NOT_FOUND[self.mode]}</div></main>", None)
+            return self._status_page(user)
+        listed = self.listed_users()
+        return self._page(self._main(self._list(listed)), None, listed)
+
+    def _status_page(self, user: MockUser) -> str:
+        parents, others = [] if user is self.root else [self.root], self.thread_of(user)
+        focal = self._tombstone(user.tombstone) if user.tombstone else self._focal(user)
+        if self.focal_delay_ms:
+            focal = f'<template id="late-focal">{focal}</template>'
+        replies = self._list(others, hide_blocked=True)
+        content = f"{self._list(parents)}<section>{focal}</section>{replies}"
+        if self.mode == "new" and self.rebuild:
+            content = f'<section>{focal}</section><template id="conversation">{content}</template>'
+        return self._page(self._main(content), user, [*parents, user, *others])
 
     # ---- HTML ----
 
-    def _page(self, body: str, focal: MockUser | None) -> str:
+    def _main(self, content: str) -> str:
+        if self.mode == "new":
+            return f"<main>{content}</main>"
+        # 右側の列の文言を、ページの状態と取り違えないことも確かめる
+        trends = '<div data-testid="sidebarColumn">トレンド「このアカウントは存在しません」</div>'
+        return f'<main><div data-testid="primaryColumn">{content}</div>{trends}</main>'
+
+    def _page(self, body: str, focal: MockUser | None, shown: list[MockUser] | None = None) -> str:
+        renamed = focal is not None and focal.old_handle is not None
         state = {
             "mode": self.mode,
-            "users": {k: vars(u) for k, u in self.users.items()},
+            "users": {u.handle.lower(): vars(u) for u in shown or []},
+            "canonicalPath": focal.status_path if focal and renamed else None,
+            "blockedReply": self._tombstone(BLOCKED_REPLY) if focal else None,
+            "focalDelayMs": self.focal_delay_ms,
+            "rebuild": self.rebuild,
+            "menuLoadMs": self.menu_load_ms,
             "reasons": self.reasons,
             "rateLimits": self.rate_limits,
         }
@@ -93,16 +214,29 @@ class MockX:
 <style>body{{font:15px sans-serif;margin:0}} main{{width:600px;margin:auto}}
 [role=menu],[role=dialog],[role=alertdialog]{{position:fixed;top:80px;left:50%;background:#fff;border:1px solid #ccc;padding:8px;z-index:10}}
 [role=menuitem],[role=radio],button{{display:block;padding:4px;cursor:pointer}}
+.shade{{position:fixed;inset:0;background:rgba(0,0,0,.4);transition:opacity .15s}} [data-closing] .shade{{opacity:0}}
+main ul{{position:relative;list-style:none;margin:0;padding:0}} main li{{position:absolute;top:0;left:0;width:100%}}
 .post-head{{display:flex;justify-content:space-between}} .menu-wrap{{display:flex;align-items:center;gap:4px}}</style></head>
-<body>{body}<script type="application/json" id="mock-state">{json.dumps(state, ensure_ascii=False).replace("</", "<\\/")}</script>
+<body>{body}<div id="layers"><div></div></div><script type="application/json" id="mock-state">{json.dumps(state, ensure_ascii=False).replace("</", "<\\/")}</script>
 <script>{MOCK_JS}</script></body></html>"""
 
-    def _list(self, users: list[MockUser]) -> str:
+    def _list(self, users: list[MockUser], hide_blocked: bool = False) -> str:
+        def item(u: MockUser) -> str:
+            if hide_blocked and u.blocked:
+                return self._tombstone(BLOCKED_REPLY)
+            return self._new_post(u, focal=False) if self.mode == "new" else self._old_post(u)
+
         if self.mode == "new":
-            items = "".join(f"<li>{self._new_post(u, focal=False)}</li>" for u in users)
-            return f'<div><ul style="list-style:none;padding:0">{items}</ul></div>'
-        cells = "".join(f'<div data-testid="cellInnerDiv">{self._old_post(u)}</div>' for u in users)
+            items = "".join(f'<li data-index="{i}"><div><div>{item(u)}</div></div></li>' for i, u in enumerate(users))
+            return f'<div><ul>{items}</ul></div>'
+        cells = "".join(f'<div data-testid="cellInnerDiv">{item(u)}</div>' for u in users)
         return f'<div aria-label="ホームタイムライン">{cells}</div>'
+
+    def _tombstone(self, text: str) -> str:
+        if self.mode == "new":
+            return f'<div class="tombstone"><div>{html.escape(text)}</div></div>'
+        # 旧UIはポストと同じ article で囲む
+        return f'<article role="article" tabindex="-1"><span>{html.escape(text)}</span> <a href="https://help.x.com/">詳細はこちら</a></article>'
 
     def _focal(self, user: MockUser) -> str:
         return self._new_post(user, focal=True) if self.mode == "new" else \
@@ -111,13 +245,14 @@ class MockX:
     @staticmethod
     def _new_post(u: MockUser, focal: bool) -> str:
         pid = f"p-{u.handle}"
+        time_link = u.time_link if focal else u.status_path
         inner = f"""<article{'' if focal else ' role="none"'} class="post">
   <div class="post-head">
     <div id="{pid}-author">
       <div data-post-avatar="true"><a href="/{u.handle}" tabindex="-1"><img alt="@{u.handle}" width="20" height="20"></a></div>
       <span><a href="/{u.handle}"><div dir="auto">{html.escape(u.name)}</div></a></span>
       <span><a href="/{u.handle}" tabindex="-1"><span dir="ltr">@{u.handle}</span></a></span>
-      <a id="{pid}-time" href="/{u.handle}/status/{u.status_id}">12月16日</a>
+      <a id="{pid}-time" href="{time_link}">12月16日</a>
     </div>
     <div class="menu-wrap"><button data-slot="xds-menu-trigger" aria-haspopup="menu" aria-expanded="false" aria-label="もっと見る" type="button" data-mock-user="{u.handle}">…</button></div>
   </div>
@@ -126,7 +261,7 @@ class MockX:
 </article>"""
         if focal:
             return inner
-        return f'<div role="article" tabindex="0" data-href="/{u.handle}/status/{u.status_id}"><a href="/{u.handle}/status/{u.status_id}" aria-hidden="true" tabindex="-1"></a>{inner}</div>'
+        return f'<div role="article" tabindex="0" data-href="{u.status_path}"><a href="{u.status_path}" aria-hidden="true" tabindex="-1"></a>{inner}</div>'
 
     @staticmethod
     def _old_post(u: MockUser) -> str:
@@ -135,7 +270,7 @@ class MockX:
     <div data-testid="User-Name">
       <div><a href="/{u.handle}" role="link"><div><span>{html.escape(u.name)}</span></div></a></div>
       <div><a href="/{u.handle}" role="link" tabindex="-1"><div dir="ltr"><span>@{u.handle}</span></div></a>
-      <a href="/{u.handle}/status/{u.status_id}"><time datetime="2026-12-16T00:00:00.000Z">12月16日</time></a></div>
+      <a href="{u.time_link}"><time datetime="2026-12-16T00:00:00.000Z">12月16日</time></a></div>
     </div>
     <div><div class="menu-wrap"><button data-testid="caret" aria-haspopup="menu" aria-label="もっと見る" data-mock-user="{u.handle}">…</button></div></div>
   </div>
@@ -152,27 +287,121 @@ MOCK_JS = r"""
   const el = (html) => { const t = document.createElement('template'); t.innerHTML = html.trim(); return t.content.firstElementChild; };
   let menu = null, menuButton = null;
 
+  // 実際の X は、ID が変わっていれば URL を今の ID に書き換える。
+  // 旧UIでパラメーターが残るかは未確認なので、消える（拡張機能にとって不利な）動きにしておく
+  if (S.canonicalPath && location.pathname !== S.canonicalPath) {
+    history.replaceState(null, '', S.canonicalPath + (isNew ? location.search : ''));
+  }
+  // 新UIの一覧は、行の高さを測って絶対位置に置く。高さが 0 で中身のある行は、測り損ねとみなして無視する
+  function layoutRows(list) {
+    const rows = [...list.children], heights = new Map();
+    const measure = (targets) => {
+      for (const row of targets) if (row.offsetHeight > 0 || row.childElementCount === 0) heights.set(row, row.offsetHeight);
+      let top = 0;
+      for (const row of rows) { row.style.transform = `translateY(${top}px)`; top += heights.get(row) ?? 0; }
+      list.style.height = `${top}px`;
+    };
+    measure(rows);
+    const observer = new ResizeObserver((entries) => measure(entries.map((e) => e.target)));
+    rows.forEach((row) => observer.observe(row));
+  }
+  const showLateFocal = () => {
+    const late = document.getElementById('late-focal');
+    if (late) setTimeout(() => late.replaceWith(late.content), S.focalDelayMs);
+  };
+  if (isNew) document.querySelectorAll('main ul').forEach(layoutRows);
+  showLateFocal();
+  // 先に出ていたポストは要素ごと入れ替わり、そのメニューも消える
+  function rebuild() {
+    const conversation = document.getElementById('conversation');
+    if (!conversation) return;
+    closeMenu();
+    document.querySelector('main').replaceChildren(conversation.content);
+    document.querySelectorAll('main ul').forEach(layoutRows);
+    send('rebuilt', {});
+  }
+
+  // 確認画面と、周りを暗くする背景。どちらのUIも閉じるときにフェードアウトする
+  function openConfirm(inner) {
+    const root = el(isNew
+      ? `<div data-base-ui-portal><div><div class="shade" data-slot="xds-modal-backdrop"></div></div><div data-slot="xds-modal-viewport"><div data-slot="xds-modal-surface" role="dialog">${inner}</div></div></div>`
+      : `<div><div><div class="shade" data-testid="mask"></div><div role="alertdialog"><div data-testid="confirmationSheetDialog">${inner}</div></div></div></div>`);
+    (isNew ? document.body : document.getElementById('layers')).appendChild(root);
+    return { root, close: () => { root.toggleAttribute('data-closing', true); setTimeout(() => root.remove(), 150); } };
+  }
+
+  // 新UIは、ブロックした人のポストを自分で消す。ポストのページの返信は文言に置き換える
+  function dropBlockedPost(h) {
+    const post = document.querySelector(`[data-href^="/${h}/status/"]`);
+    if (S.blockedReply) post?.replaceWith(el(S.blockedReply)); else post?.closest('li').replaceChildren();
+  }
+
   const closeMenu = () => { menu?.remove(); menu = null; menuButton?.setAttribute('aria-expanded', 'false'); menuButton = null; };
   const user = (h) => S.users[h.toLowerCase()];
 
+  // 新UIのメニューは、ボタンを押してから離すまでと、離した直後のクリックを無視する
+  let guard = null;
+  if (isNew) document.addEventListener('pointerdown', (e) => {
+    if (e.target.closest?.('[role=menuitem]')) { guard = null; return; }
+    if (!e.target.closest?.('[data-mock-user]')) return;
+    const armed = guard = { released: false, settling: false };
+    addEventListener('pointerup', function onUp(up) {
+      if (up.pointerId !== e.pointerId) return;
+      removeEventListener('pointerup', onUp, true);
+      armed.released = armed.settling = true;
+      setTimeout(() => { armed.settling = false; }, 0);
+    }, true);
+  }, true);
+  const isAbsorbed = (click) => guard !== null && (!guard.released || guard.settling || click.detail !== 0);
+
+  function menuItems(h, u) {
+    const blockText = u.blocked ? `@${h}さんのブロックを解除` : `@${h}さんをブロック`;
+    const followText = `@${h}さん${u.following ? 'のフォローを解除' : 'をフォロー'}`;
+    // ID を含む項目がブロック・報告より前にも並ぶ
+    return isNew
+      ? `<div><div>${u.blocked ? '' : `<div role="menuitem" data-act="follow">${followText}</div>
+        <div role="menuitem">リストから追加/削除</div>
+        <div role="menuitem">@${h}さんをミュート</div>`}
+        <div role="menuitem">この会話をミュート</div>
+        <div role="menuitem" data-act="block">${blockText}</div>
+        <div role="menuitem">ポストアクティビティを表示</div>
+        <div role="menuitem">埋め込みポスト</div>
+        <div role="menuitem" data-act="report">ポストを報告</div>
+        <div role="menuitem">コミュニティノートをリクエスト</div></div></div>`
+      : `<div data-testid="Dropdown"><div role="menuitem">興味がない</div>
+        <div role="menuitem" data-act="follow">${followText}</div>
+        <div role="menuitem">@${h}さんをリストに追加/削除</div>
+        <div role="menuitem">@${h}さんをミュート</div>
+        <div role="menuitem" data-act="block" data-testid="block">${blockText}</div>
+        <div role="menuitem" data-act="report" data-testid="report">ポストを報告</div></div>`;
+  }
+
+  // 新UIは、最初にメニューを開いたときに項目の部品を読み込む
+  let itemsLoaded = !isNew;
   function openMenu(button) {
     const h = button.dataset.mockUser, u = user(h);
     closeMenu();
     menuButton = button;
     button.setAttribute('aria-expanded', 'true');
-    const blockText = u.blocked ? `@${h}さんのブロックを解除` : `@${h}さんをブロック`;
-    const items = isNew
-      ? `<div role="menuitem">興味がない</div>${u.following ? `<div role="menuitem">@${h}さんのフォローを解除</div>` : ''}<div role="menuitem" data-act="block">${blockText}</div><div role="menuitem" data-act="report">ポストを報告</div>`
-      : `<div data-testid="Dropdown"><div role="menuitem">興味がない</div>${u.following ? `<div role="menuitem">@${h}さんのフォローを解除</div>` : ''}<div role="menuitem" data-testid="block" data-act="block">${blockText}</div><div role="menuitem" data-testid="report" data-act="report">ポストを報告</div></div>`;
-    menu = el(`<div role="menu">${items}</div>`);
+    const opened = menu = el(`<div role="menu"${isNew ? ' data-slot="xds-menu-content"' : ''}></div>`);
+    const fill = () => { itemsLoaded = true; opened.replaceChildren(el(menuItems(h, u))); };
+    if (itemsLoaded) fill();
+    else { opened.append(el('<div aria-hidden="true">…</div>')); setTimeout(fill, S.menuLoadMs); }
+    if (S.rebuild === 'menuOpened') setTimeout(rebuild, 150);
     menu.addEventListener('click', (e) => {
+      if (isAbsorbed(e)) return;
       const act = e.target.closest('[data-act]')?.dataset.act;
       if (act === 'block') {
         closeMenu();
         // 実際の新UIはブロック解除だけ確認画面を出さずにすぐ実行する（ブロックは確認画面あり）
-        if (isNew && u.blocked) { u.blocked = false; send('block', { user: h, blocked: false }); }
+        if (isNew && u.blocked) {
+          u.blocked = false;
+          send('block', { user: h, blocked: false });
+          if (S.rebuild === 'unblocked') rebuild();
+        }
         else openBlockConfirm(h);
       }
+      if (act === 'follow') { closeMenu(); send('follow', { user: h }); }
       if (act === 'report') { closeMenu(); openReport(h); }
     });
     document.body.appendChild(menu);
@@ -182,6 +411,8 @@ MOCK_JS = r"""
   // 新UI: mousedown で開閉する（Base UI 想定）、旧UI: click で開閉する
   document.addEventListener(isNew ? 'mousedown' : 'click', (e) => {
     const button = e.target.closest?.('[data-mock-user]');
+    // 新UIは、一覧のポストのボタンでもリンクでもない場所を押すと、開く準備としてそのポストを読み込む
+    if (isNew && e.target.closest?.('[data-href]') && !e.target.closest('button, a, [role=button], [role=link]')) send('preload', {});
     if (!button) return;
     if (menu && menuButton === button) closeMenu(); else openMenu(button);
   });
@@ -190,41 +421,57 @@ MOCK_JS = r"""
     if (e.key !== 'Escape') return;
     if (menu) { closeMenu(); return; }
     const dialogs = document.querySelectorAll('[role="dialog"], [role="alertdialog"]');
-    if (dialogs.length) { dialogs[dialogs.length - 1].remove(); send('dialogClosed', {}); }
+    const top = dialogs[dialogs.length - 1];
+    if (top) { (top.closest('[data-base-ui-portal], #layers > div') ?? top).remove(); send('dialogClosed', {}); }
   });
 
   function openBlockConfirm(h) {
     const u = user(h), unblocking = u.blocked;
     const label = unblocking ? 'ブロック解除' : 'ブロック';
     const ok = isNew ? `<button type="button">${label}</button>` : `<button data-testid="confirmationSheetConfirm">${label}</button>`;
-    const dialog = el(`<div role="alertdialog"><p>@${h}さんを${label}しますか？</p>${ok}<button type="button" data-cancel>キャンセル</button></div>`);
-    dialog.addEventListener('click', (e) => {
-      if (e.target.closest('[data-cancel]')) { dialog.remove(); send('blockCanceled', { user: h }); return; }
-      if (e.target.tagName === 'BUTTON') { u.blocked = !unblocking; dialog.remove(); send('block', { user: h, blocked: !unblocking }); }
+    const { root, close } = openConfirm(`<p>@${h}さんを${label}しますか？</p>${ok}<button type="button" data-cancel>キャンセル</button>`);
+    root.addEventListener('click', (e) => {
+      if (e.target.closest('[data-cancel]')) { close(); send('blockCanceled', { user: h }); return; }
+      if (e.target.tagName === 'BUTTON') {
+        u.blocked = !unblocking; close();
+        const sent = send('block', { user: h, blocked: !unblocking });
+        if (isNew && !unblocking) dropBlockedPost(h);
+        // 旧UIは、フォロー中の人をブロックすると再読み込みされる
+        if (!isNew && u.following && !unblocking) sent.then(() => location.reload());
+      }
     });
-    document.body.appendChild(dialog);
   }
 
   function openReport(h) {
     // 実際の画面と同じく、最初は何も選ばれておらず「次へ」は押せない
     let selected = null;
-    // 新UI: 公開されている新UIのコードと同じ構造（li の中に文言付きの label と、文言のない role=radio のボタン）
+    // 新UI: li の中に、文言付きの label と、文言のない role=radio と、見えない input が並ぶ
     const options = S.reasons.map((r, i) => isNew
-      ? `<li><label for="c${i}" id="c${i}-label">${r}</label><button type="button" role="radio" id="c${i}" aria-checked="false" aria-labelledby="c${i}-label" data-reason="${r}"></button></li>`
+      ? `<li><label for="c${i}" id="c${i}-label"><span data-slot="xds-list-label"><span>${r}</span></span></label><span role="radio" tabindex="0" aria-checked="false" aria-labelledby="c${i}-label"></span><input type="radio" name="reason" id="c${i}" tabindex="-1" aria-hidden="true" style="position:absolute;opacity:0" data-reason="${r}"></li>`
       : `<div><label><input type="radio" name="reason" data-reason="${r}">${r}</label></div>`).join('');
     const next = isNew ? '<button type="button" data-next disabled>次へ</button>' : '<button data-testid="ChoiceSelectionNextButton" data-next disabled>次へ</button>';
     const group = isNew ? `<div role="radiogroup"><ul>${options}</ul></div>` : `<div role="radiogroup">${options}</div>`;
-    const dialog = el(`<div role="dialog"><h2>何を報告していますか？</h2>${group}${next}</div>`);
+    const dialog = el(`<div role="dialog"><h2>${isNew ? '問題を報告' : '何を報告していますか？'}</h2>${group}${next}</div>`);
+    // 新UIは、報告画面を開いている間 URL が変わる
+    const postUrl = location.href;
+    if (isNew) history.pushState(null, '', '/i/safety/report_story_start');
+    const close = () => { dialog.remove(); if (isNew) history.replaceState(null, '', postUrl); };
     dialog.addEventListener('click', (e) => {
       const opt = e.target.closest('[data-reason]');
       if (opt) {
         selected = opt.dataset.reason;
-        dialog.querySelectorAll('[role=radio]').forEach((r) => r.setAttribute('aria-checked', String(r === opt)));
+        dialog.querySelectorAll('[role=radio]').forEach((r) => r.setAttribute('aria-checked', String(r.nextElementSibling === opt)));
         dialog.querySelector('[data-next]').disabled = false;
         return;
       }
       if (e.target.closest('[data-next]')) {
-        if (S.rateLimits > 0) { S.rateLimits--; send('rateLimited', { user: h }); return; }
+        if (S.rateLimits > 0) {
+          S.rateLimits--;
+          send('rateLimited', { user: h });
+          // 旧UIは同じ画面のまま進まない
+          if (isNew) dialog.replaceChildren(el('<div><h2>問題を報告</h2><div role="alert"><h1>エラー</h1><p>問題が発生しました。しばらくしてからやりなおしてください。</p></div><button type="button" data-close>OK</button></div>'));
+          return;
+        }
         if (!selected.startsWith('スパム')) {
           // スパム以外は追加の質問が出て止まる（レビューで報告された状況）
           dialog.replaceChildren(el('<div><p>詳しく教えてください</p><textarea required></textarea></div>'));
@@ -236,7 +483,8 @@ MOCK_JS = r"""
         send('report', { user: h, reason: selected });
         return;
       }
-      if (e.target.closest('[data-done]')) { dialog.remove(); send('reportClosed', { user: h }); }
+      if (e.target.closest('[data-close]')) close();
+      if (e.target.closest('[data-done]')) { close(); send('reportClosed', { user: h }); }
     });
     document.body.appendChild(dialog);
   }

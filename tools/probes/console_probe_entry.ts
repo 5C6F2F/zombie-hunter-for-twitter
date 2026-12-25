@@ -19,9 +19,11 @@ import {
 } from "../../src/content/menu.ts";
 import {
   findMenuButton,
+  findPostByStatusId,
   findPosts,
   getPostAuthor,
   getPostCell,
+  parseStatusId,
   sameUserId,
 } from "../../src/content/post.ts";
 import {
@@ -55,7 +57,12 @@ const dumpInteractive = (root: Element): Dump[] =>
     ),
   ).filter(isShown).slice(0, 80).map((e) => describe(e) ?? {});
 
+/** user を省略すると、ポストのページではそのポスト（拡張機能と同じく番号で探す）、それ以外では先頭のポスト */
 function findTargetPost(user: string | undefined): HTMLElement | null {
+  const statusId = parseStatusId(location.pathname);
+  if (!user && statusId) {
+    return findPostByStatusId(statusId);
+  }
   const posts = findPosts();
   return user
     ? posts.find((p) => {
@@ -167,7 +174,10 @@ async function report(
   return save({ ...result, closed: topDialog() === null });
 }
 
-/** ブロックの確認画面を開いて記録し、キャンセルする。確認画面なしでブロックされる可能性もあるので、ゾンビのポストにだけ使う */
+/**
+ * ブロックの確認画面を開いて記録し、キャンセルする。確認画面なしでブロックされる可能性もあるので、ゾンビのポストにだけ使う。
+ * ブロック済みの人は、新UIでは確認画面を出さずに解除されるので調べない。
+ */
 async function block(user: string): Promise<Dump> {
   if (!user) {
     return save({
@@ -182,6 +192,10 @@ async function block(user: string): Promise<Dump> {
   if (!item) {
     await closeMenu(opened.value);
     return save({ error: "block item not found" });
+  }
+  if (item.state === "blocked") {
+    await closeMenu(opened.value);
+    return save({ error: "ブロック済みなので調べません", user });
   }
   item.element.click();
   const confirm = await waitFor(() => findConfirmButton(item.state), 3000);
@@ -214,7 +228,7 @@ async function block(user: string): Promise<Dump> {
   block,
 };
 
-// 貼り付けたら、ページの概要と先頭のポストのメニューを調べる
+// 貼り付けたら、ページの概要と対象のポストのメニューを調べる
 (async () => {
   const pageSummary = summary();
   const menuResult = await menu();

@@ -106,9 +106,28 @@ Playwright を使います（`uv venv .venv && uv pip install --python .venv/bin
 
 ```sh
 .venv/bin/python tools/e2e.py            # 模擬 X（新UI・旧UI）で一通りの動作を確認。実際の X には接続しない
-.venv/bin/python tools/dom_check.py      # 実際の新UIの HTML（ログアウト状態）でポストの解析を確認
+.venv/bin/python tools/e2e.py --real     # 同じ確認を、模擬 X の代わりに本物の新UIのプログラムで行う
+.venv/bin/python tools/real_ui.py        # 本物の新UIのプログラムを拡張機能付きで開き、手で触って確認
+.venv/bin/python tools/replay_backup.py zombie-hunter-backup.json  # エクスポートした全員で一括通報が最後まで進むかを、模擬 X で確認
+.venv/bin/python tools/dom_check.py      # 実際の新UIの HTML（ログアウト状態）でポストの解析を確認（※）
 .venv/bin/python tools/console_probe.py  # 普段のブラウザで確認するためのファイルを ~/Downloads/zombie-hunter-test に作る
 ```
+
+※ 2026年12月時点では、X がログアウト状態の HTML にポストを含めなくなったため失敗します。代わりに `e2e.py --real` を使ってください。
+
+`e2e.py --real` と `real_ui.py` は、X が公開している新UIのプログラム（ログインせずに x.com を開くと読み込まれるもの）を取得し、
+作り物のデータで手元で動かします。X のアカウントは要らず、ブロックや報告を押しても手元で受け止めるので X には送りません。
+
++ 実行するたびに、いま配信されている版を調べて使います。X の更新で拡張機能が動かなくなっていないかを確かめられます。
++ 取得したファイルは `tools/out/x-web/` に版ごとに保存します（リポジトリには入りません）。`--x-version` で以前の版も指定できます。
++ X のプログラムの作りが大きく変わると、動かし方の修正が必要になります。
+  書き換える場所が見つからない場合は `tools/x_web.py`、ポストが表示されない場合は `tools/x_api.py` を直してください（どちらかはエラーに出ます）。
++ 旧UIと、X のサーバー側の動き（実際の報告の受け付けやアクセス制限）は確かめられません。
+
+模擬 X の新UIは、このプログラムで確かめた動き（2026年12月25日時点）に合わせています。
+
+`replay_backup.py` は、各ポストのいまの状態（ID の変更・削除・凍結など）を X 公式の oEmbed API（ログイン不要）で調べ、
+同じ状態を模擬 X に作って動かします。実際の X に報告・ブロックは送信しません。調べた結果は `tools/out/` に保存して使い回します。
 
 X は自動操作のブラウザからのログインを制限するので、ログインが必要な確認は普段のブラウザで行います。
 `console_probe.py` で作った `extension/` を読み込み、x.com で DevTools のコンソールに `console_probe.js` を貼り付けると、
