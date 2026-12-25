@@ -146,7 +146,10 @@ async function report(
     return save({ error: "report item not found" });
   }
   item.click();
-  await waitFor(() => detectReportScreen().kind !== "Other" || null, 5000);
+  await waitFor(
+    () => detectReportScreen().kind === "ChooseReason" || null,
+    5000,
+  );
   await sleep(1000);
   const screen = detectReportScreen();
   const dialog = topDialog();

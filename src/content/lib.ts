@@ -1,5 +1,21 @@
 import { sleep } from "../lib/lib.ts";
 
+/**
+ * タブを開いたときの URL。
+ * 対象のユーザーIDが変わっていると X が URL を書き換えるので、location ではなく最初の URL を使う。
+ */
+export const initialURL = (): URL =>
+  new URL(
+    performance.getEntriesByType("navigation")[0]?.name ?? location.href,
+  );
+
+/** ログインしているか。X 自身も、この Cookie があるかどうかで判断している */
+export const isLoggedIn = (): boolean =>
+  /(?:^|;\s*)twid=/.test(document.cookie);
+
+/** タブが背面にあるか。背面では、X の描画が途中で止まることがある */
+export const isTabHidden = (): boolean => document.visibilityState === "hidden";
+
 export function click(element: Element): void {
   const clickEvent = new MouseEvent("click", {
     bubbles: true,
@@ -86,6 +102,11 @@ export const waitForElement = <T extends Element = HTMLElement>(
   timeoutMs = 1000,
 ): Promise<T | null> =>
   waitFor(() => parent.querySelector<T>(selector), timeoutMs);
+
+export const matchesAny = (
+  patterns: readonly RegExp[],
+  text: string,
+): boolean => patterns.some((pattern) => pattern.test(text));
 
 export const normalizedText = (element: Element): string =>
   (element.textContent ?? "").replace(/\s+/g, " ").trim();

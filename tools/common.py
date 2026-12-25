@@ -30,30 +30,38 @@ def build_extension() -> None:
     subprocess.run([str(DENO), "task", "build"], cwd=ROOT, check=True, env=env)
 
 
-def prepend_script(dist: Path, target: Path, script: str) -> Path:
-    """content script の前に script を実行するようにしたコピーを作る"""
+def prepend_script(dist: Path, target: Path, script: str, parts: tuple[str, ...] = ("content",)) -> Path:
+    """content script（parts に background も入れれば、その両方）の前に script を実行するようにしたコピーを作る"""
     shutil.copytree(dist, target)
-    main = target / "content" / "main.js"
-    main.write_text(f"{script}\n{main.read_text(encoding='utf-8')}", encoding="utf-8")
+    for main in (target / part / "main.js" for part in parts):
+        # 1.7 までの版には background がない
+        if main.exists():
+            main.write_text(f"{script}\n{main.read_text(encoding='utf-8')}", encoding="utf-8")
     return target
 
 
-def speed_up(dist: Path, target: Path, speed: int = 10) -> Path:
+def speed_up(dist: Path, target: Path, parts: tuple[str, ...] = ("content", "background"), speed: int = 10) -> Path:
     """拡張機能の待ち時間と時計だけを speed 倍にしたコピーを作る（長く待つ動作や大人数の確認用）"""
     return prepend_script(dist, target, f"""{{
   const [wait, now, start] = [globalThis.setTimeout.bind(globalThis), Date.now.bind(Date), Date.now()];
   globalThis.setTimeout = (run, ms = 0, ...args) => wait(run, ms / {speed}, ...args);
   Date.now = () => start + (now() - start) * {speed};
-}}""")
+}}""", parts)
 
 
-def shorten_countdown(dist: Path, target: Path, speed: int = 10) -> Path:
-    """「○秒後に…」と表示して待つ時間だけを speed 分の1にしたコピーを作る。X の画面を待つ時間は変えない"""
-    return prepend_script(dist, target, f"""{{
-  const wait = globalThis.setTimeout.bind(globalThis);
+def shorten_countdown(dist: Path, target: Path) -> Path:
+    """「○秒後に…」と表示して待つ時間だけをほとんどなくしたコピーを作る。X の画面を待つ時間は変えない。
+
+    表示を1回書き換えるごとに、時計を10秒進める。
+    """
+    return prepend_script(dist, target, """{
+  const [wait, now] = [globalThis.setTimeout.bind(globalThis), Date.now.bind(Date)];
   const isCounting = () => /\\d+秒後/.test(document.getElementById("zombie-hunter-notification")?.textContent ?? "");
-  globalThis.setTimeout = (run, ms = 0, ...args) => wait(run, isCounting() ? ms / {speed} : ms, ...args);
-}}""")
+  let skippedMs = 0;
+  Date.now = () => now() + skippedMs;
+  globalThis.setTimeout = (run, ms = 0, ...args) =>
+    isCounting() ? wait(() => { skippedMs += 10_000; run(...args); }, 10) : wait(run, ms, ...args);
+}""")
 
 
 def unpacked_extension_id(path: Path) -> str:

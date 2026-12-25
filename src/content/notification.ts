@@ -51,16 +51,21 @@ export function showTemporaryNotification(
   setTimeout(() => notification.remove(), temporaryDurationMs);
 }
 
-/** 残り秒数を表示しながら待つ */
+/**
+ * 残り秒数を表示しながら待つ。途中で shouldWait が false になったら、そこで終える。
+ * 背面のタブではタイマーが1分に1回まで間引かれるので、呼ばれた回数ではなく時刻で数える。
+ */
 export async function showCountdown(
   seconds: number,
   describe: (remaining: number) => string,
+  shouldWait: () => Promise<boolean>,
 ): Promise<void> {
-  for (let remaining = seconds; remaining > 0; remaining--) {
-    showNotification(describe(remaining), "warn");
+  const endsAt = Date.now() + seconds * 1000;
+  const secondsLeft = (): number => Math.ceil((endsAt - Date.now()) / 1000);
+  while (secondsLeft() > 0 && await shouldWait()) {
+    showNotification(describe(secondsLeft()), "warn");
     await sleep(1000);
   }
-  removeNotification();
 }
 
 export function removeNotification(): void {

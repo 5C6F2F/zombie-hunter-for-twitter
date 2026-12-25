@@ -14,6 +14,7 @@ x.com へのリクエストはすべて模擬ページに差し替え、それ�
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -29,10 +30,10 @@ from urllib.parse import urlparse
 from common import (
     DIST_DIR, OUT_DIR, build_extension, prepend_script, shorten_countdown, speed_up, unpacked_extension_id,
 )
-from mock_x import BLANK_PAGE, BLOCKED_REPLY, MockUser, MockX, Mode
+from mock_x import BLANK_PAGE, BLOCKED_REPLY, LOCKED_PATH, Account, MockUser, MockX, Mode, PageLoad
 from playwright.sync_api import BrowserContext, FilePayload, Page, Route, sync_playwright
 from playwright.sync_api import Error as PlaywrightError
-from x_api import LOGIN_COOKIES, ApiRequest, respond
+from x_api import LOGIN_COOKIES, ApiRequest, is_post_query, respond
 from x_web import FILES_URL, XWeb, open_x_web, read_file, read_page
 
 SEPARATOR = "sepalator" * 10
@@ -88,12 +89,30 @@ class Env:
 
     def start_all_purge(self) -> Page:
         """ポップアップの「通報開始」を押し、作業用のタブを返す"""
+        # リストを storage に直接書き込んだときは、ポップアップの一覧に出ていない
+        self.storage_page().reload()
         with self.ctx.expect_page() as new_page:
             self.storage_page().locator("#all-purge-button").click()
         return new_page.value
 
     def all_purge_stopped(self) -> bool:
         return self.storage_get("allPurgeRunningKey").get("allPurgeRunningKey") is False
+
+    def watch_often(self) -> None:
+        """一括通報のタブの見張りは1分ごとなので、間隔を縮める"""
+        self.storage_page().evaluate("() => chrome.alarms.create('all-purge-watch', { periodInMinutes: 0.02 })")
+
+    def set_account(self, account: Account) -> None:
+        """ログアウトや、アカウントのロックを再現する。X の画面は、次に通信したときに変わる"""
+        self.mock.account = account
+        if account == "loggedOut":
+            self.ctx.clear_cookies(name="twid")
+        else:
+            self.log_in()
+
+    def log_in(self) -> None:
+        self.ctx.add_cookies([{"name": name, "value": value, "domain": ".x.com", "path": "/"}
+                              for name, value in LOGIN_COOKIES.items()])
 
     def zombie_ids(self) -> list[str]:
         value = str(self.storage_get().get("zombiesKey") or "")
@@ -129,9 +148,19 @@ def wait_until(cond: Callable[[], bool], timeout: float, message: str) -> None:
 def answer_as_mock(route: Route, mock: MockX) -> None:
     """模擬ページを返す"""
     if urlparse(route.request.url).hostname in ("x.com", "twitter.com"):
-        route.fulfill(status=200, content_type="text/html; charset=utf-8", body=mock.render(route.request.url))
+        body = mock.render(route.request.url)
+        answer_document(route, mock, body)
     else:
         route.abort()
+
+
+def answer_document(route: Route, mock: MockX, body: str) -> None:
+    """直前に数えた読み込みの結果に合わせて、ページそのものを返す"""
+    if mock.page_load == "refused":
+        # 中身が空なので、ブラウザのエラー画面になる
+        route.fulfill(status=429, body="")
+    else:
+        route.fulfill(status=200, content_type="text/html; charset=utf-8", body=body)
 
 
 def answer_as_real(route: Route, mock: MockX, web: XWeb) -> None:
@@ -146,12 +175,21 @@ def answer_as_real(route: Route, mock: MockX, web: XWeb) -> None:
     elif url.hostname not in ("x.com", "api.x.com"):
         route.abort()
     elif request.resource_type == "document":
-        body = BLANK_PAGE if mock.start_page_load(request.url) == "blank" else read_page(web)
-        route.fulfill(status=200, content_type="text/html; charset=utf-8", body=body)
+        answer_document(route, mock, BLANK_PAGE if mock.start_page_load(request.url) == "blank" else read_page(web))
+    elif mock.page_load == "stalled" and is_post_query(request.url):
+        # 答えないままにする。ページを移れば取り消される
+        pass
     else:
         body = (request.post_data_buffer or b"").decode("utf-8", errors="replace")
         response = respond(mock, ApiRequest(request.url, body, request.frame.url))
         route.fulfill(status=response.status, json=response.body)
+
+
+def allow_extension_reload(profile: Path) -> None:
+    """デベロッパーモードを入れておく。そうしないと、拡張機能の更新を再現したときに、読み込み直されずに無効になる"""
+    preferences = profile / "Default" / "Preferences"
+    preferences.parent.mkdir()
+    preferences.write_text(json.dumps({"extensions": {"ui": {"developer_mode": True}}}), encoding="utf-8")
 
 
 @contextmanager
@@ -160,6 +198,7 @@ def open_env(mode: Mode, dist: Path = DIST_DIR, web: XWeb | None = None, show: b
     mock = MockX(mode)
     logs: list[str] = []
     with sync_playwright() as p, tempfile.TemporaryDirectory(prefix="zh-e2e-") as profile:
+        allow_extension_reload(Path(profile))
         ctx = p.chromium.launch_persistent_context(
             profile,
             channel="chromium",
@@ -192,9 +231,9 @@ def open_env(mode: Mode, dist: Path = DIST_DIR, web: XWeb | None = None, show: b
         ctx.route("**/*", handle)
         if web:
             ctx.add_init_script(web.init_script)
-            ctx.add_cookies([{"name": name, "value": value, "domain": ".x.com", "path": "/"}
-                             for name, value in LOGIN_COOKIES.items()])
         env = Env(ctx, mock, unpacked_extension_id(dist), logs)
+        env.log_in()
+        ctx.add_init_script(RECORD_NOTIFICATIONS)
         env.storage_page().evaluate("() => chrome.storage.local.clear()")
         _pump[:] = [env.storage_page()]
         try:
@@ -247,7 +286,49 @@ def blocked_handles(env: Env) -> list[str]:
 
 
 def notification(page: Page) -> str:
-    return page.evaluate("() => document.getElementById('zombie-hunter-notification')?.textContent ?? ''")
+    try:
+        return page.evaluate("() => document.getElementById('zombie-hunter-notification')?.textContent ?? ''")
+    except PlaywrightError as error:
+        if "Execution context was destroyed" in str(error):
+            # 次のページへ移っている途中
+            return ""
+        raise
+
+
+# 表示した文言を、ページを移っても残るように記録する。秒読みは最初の1回だけ
+RECORD_NOTIFICATIONS = r"""(() => {
+  const key = "zh-test-notifications";
+  const withoutSeconds = (text) => text.replace(/\d+秒後/, "");
+  new MutationObserver(() => {
+    const text = document.getElementById("zombie-hunter-notification")?.textContent;
+    const texts = JSON.parse(sessionStorage.getItem(key) ?? "[]");
+    if (text && withoutSeconds(texts.at(-1) ?? "") !== withoutSeconds(text)) {
+      sessionStorage.setItem(key, JSON.stringify([...texts, text]));
+    }
+  }).observe(document, { childList: true, subtree: true });
+})();"""
+
+
+def shown_notifications(page: Page) -> list[str]:
+    """RECORD_NOTIFICATIONS で記録した文言"""
+    return page.evaluate("() => JSON.parse(sessionStorage.getItem('zh-test-notifications') ?? '[]')")
+
+
+def retry_waits(page: Page) -> list[int]:
+    """「○秒後にリトライします（n回目）」の秒数を、表示した順に返す。回数も1つずつ増えていることを確かめる"""
+    found = [match for text in shown_notifications(page) if (match := re.search(r"(\d+)秒後にリトライします（(\d+)回目）", text))]
+    assert [int(m[2]) for m in found] == list(range(1, len(found) + 1)), [m[0] for m in found]
+    return [int(m[1]) for m in found]
+
+
+def opened_handles(env: Env) -> list[str]:
+    """ポストのページを開かれた人を、開かれた順に返す"""
+    return [urlparse(url).path.split("/")[1] for url in env.mock.page_loads if "/status/" in url]
+
+
+def reported_handles(env: Env) -> list[str]:
+    """報告が受け付けられた人を、受け付けられた順に返す"""
+    return [str(e["user"]) for e in env.mock.events_of("report")]
 
 
 # ---------------- テスト ----------------
@@ -428,34 +509,272 @@ def test_all_purge(env: Env) -> None:
     wait_until(lambda: "完了" in notification(page), 10, "完了の表示")
 
 
-def test_all_purge_stops_when_no_spam_option(env: Env) -> None:
-    """スパムの選択肢がなければ他の理由で報告せず、リストに残して一括通報を止める"""
+def test_all_purge_without_spam_option(env: Env) -> None:
+    """スパムの選択肢がなければ、他の理由では報告しない。1人につき3回まで試し、リストに残して終える"""
     for u in users("zombie2", "zombie3", blocked=True):
         env.mock.add(u)
     env.mock.reasons = [r for r in env.mock.reasons if not r.startswith("スパム")]
     env.set_zombies(users("zombie2", "zombie3"))
-    env.storage_set({"allPurgeRunningKey": True})
-    page = env.new_page()
-    page.goto("https://x.com/home?all-purge=true")
-    wait_until(lambda: env.storage_get().get("allPurgeRunningKey") is False, 40, "一括通報が止まる")
-    assert env.zombie_ids() == ["@zombie2", "@zombie3"]
+    page = env.start_all_purge()
+    wait_until(env.all_purge_stopped, 60, "最後まで進む")
+    assert sorted(env.zombie_ids()) == ["@zombie2", "@zombie3"]
     assert not env.mock.events_of("report") and not env.mock.events_of("reportStuck")
-    assert "スパム" in notification(page), notification(page)
+    assert sorted(opened_handles(env)) == ["zombie2"] * 3 + ["zombie3"] * 3, env.mock.page_loads
+    assert any("スパム" in text for text in shown_notifications(page)), shown_notifications(page)
+    wait_until(lambda: "2人はリストに残しています" in notification(page), 5, "残した人数の表示")
 
 
-def test_all_purge_stops_when_rejected(env: Env) -> None:
-    """報告を断られ続けたら、間を空けて数回やり直してから一括通報を止める。誰もリストから外さない"""
+def test_all_purge_retries_until_accepted(env: Env) -> None:
+    """報告を断られ続けても途中でやめず、間隔を延ばしながら（2分まで）やり直し、受け付けられたら続きから進む（1.7 は7回で止まっていた）"""
+    zs = users("zombie1", "zombie2", "zombie3", blocked=True)
+    for u in zs:
+        env.mock.add(u)
+    env.mock.rate_limits = 9
+    env.set_zombies(zs)
+    page = env.start_all_purge()
+    wait_until(env.all_purge_stopped, 100, "最後まで進む")
+    assert retry_waits(page) == [10, 20, 40, 80, 120, 120, 120, 120, 120]
+    assert env.zombie_ids() == []
+    assert sorted(reported_handles(env)) == ["zombie1", "zombie2", "zombie3"], "同じ人を二重に報告したか、報告していない人がいる"
+    assert "一括通報が完了しました" in notification(page), notification(page)
+
+
+def test_all_purge_retries_every_limit(env: Env) -> None:
+    """ページの読み込み・ブロック・報告画面を開くこと・報告を送ることの、どれを断られてもやり直す。
+    全員が1回ずつブロック・報告されてからリストを離れる"""
+    zs = users("zombie1", "zombie2", "zombie3")
+    for u in zs:
+        env.mock.add(u)
+    env.mock.next_loads = ["error"] * 2
+    env.mock.block_limits, env.mock.open_limits, env.mock.rate_limits = 2, 2, 2
+    env.set_zombies(zs)
+    page = env.start_all_purge()
+    wait_until(env.all_purge_stopped, 120, "最後まで進む")
+    assert env.zombie_ids() == []
+    assert sorted(reported_handles(env)) == sorted(blocked_handles(env)) == ["zombie1", "zombie2", "zombie3"], env.mock.events
+    assert all(u.blocked for u in zs)
+    shown = "\n".join(shown_notifications(page))
+    for reason in ("ページを読み込めません", "ブロックの操作が受け付けられません", "報告が受け付けられません"):
+        assert reason in shown, shown
+
+
+def test_all_purge_outlasts_long_limit(env: Env) -> None:
+    """何十回続けて断られても、続ける（以前は、読み込み直しも見つからない人も15回で止めていた）"""
+    zs = users(*(f"zombie{i}" for i in range(4)))
+    for u in zs:
+        env.mock.add(u)
+    env.mock.next_loads = ["error"] * 25
+    env.mock.block_limits, env.mock.open_limits, env.mock.rate_limits = 10, 10, 10
+    env.set_zombies(zs)
+    page = env.start_all_purge()
+    wait_until(env.all_purge_stopped, 200, "最後まで進む")
+    assert env.zombie_ids() == []
+    assert len(retry_waits(page)) >= 40, retry_waits(page)
+    assert sorted(reported_handles(env)) == sorted(blocked_handles(env)) == [u.handle for u in zs], env.mock.events
+
+
+def test_all_purge_retries_when_not_answered(env: Env) -> None:
+    """X が何も答えず、読み込み中のままになるときも、制限とみなしてやり直す（新UIはエラーの文言を出さない）"""
+    zs = users("zombie1", blocked=True)
+    env.mock.add(zs[0])
+    env.mock.next_loads = ["ok", "stalled"]
+    env.set_zombies(zs)
+    page = env.start_all_purge()
+    wait_until(env.all_purge_stopped, 60, "最後まで進む")
+    assert reported_handles(env) == ["zombie1"] and env.zombie_ids() == []
+    assert any("ページを読み込めません" in text for text in shown_notifications(page)), shown_notifications(page)
+    assert len(retry_waits(page)) == 1
+
+
+def test_all_purge_outlasts_unknown_failure(env: Env) -> None:
+    """誰のメニューも開かないような、理由の分からない失敗が続くときも、あきらめずに続ける"""
+    zs = users("zombie1", "zombie2", blocked=True)
+    for u in zs:
+        env.mock.add(u)
+    env.mock.is_menu_broken = True
+    env.set_zombies(zs)
+    page = env.start_all_purge()
+    wait_until(lambda: len(opened_handles(env)) >= 10, 90, "試し続ける")
+    assert not env.all_purge_stopped() and sorted(env.zombie_ids()) == ["@zombie1", "@zombie2"]
+    env.mock.is_menu_broken = False
+    wait_until(env.all_purge_stopped, 40, "最後まで進む")
+    assert env.zombie_ids() == [] and sorted(reported_handles(env)) == ["zombie1", "zombie2"]
+    assert len(retry_waits(page)) >= 4
+
+
+def test_all_purge_stops_while_waiting(env: Env) -> None:
+    """やり直すまで待っている間も、停止ボタンを押せばすぐに止まる。もう一度始めると続きから進む"""
     zs = users("zombie1", "zombie2", blocked=True)
     for u in zs:
         env.mock.add(u)
     env.mock.rate_limits = 99
     env.set_zombies(zs)
-    env.storage_page().reload()
     page = env.start_all_purge()
-    wait_until(env.all_purge_stopped, 60, "一括通報が止まる")
-    assert env.zombie_ids() == ["@zombie1", "@zombie2"]
-    assert len(env.mock.events_of("rateLimited")) == 7, env.mock.events
-    wait_until(lambda: "報告が制限されています" in notification(page), 5, "理由の表示")
+    wait_until(lambda: "20秒後にリトライします" in notification(page), 40, "2回目の待機")
+    env.storage_page().locator("#all-purge-stop-button").click()
+    wait_until(lambda: "一括通報を停止しました" in notification(page), 3, "停止の表示")
+    loads = len(env.mock.page_loads)
+    pause(2)
+    assert len(env.mock.page_loads) == loads and sorted(env.zombie_ids()) == ["@zombie1", "@zombie2"]
+    env.mock.rate_limits = 0
+    env.start_all_purge()
+    wait_until(env.all_purge_stopped, 40, "最後まで進む")
+    assert sorted(reported_handles(env)) == ["zombie1", "zombie2"] and env.zombie_ids() == []
+
+
+def test_restart_uses_working_tab(env: Env) -> None:
+    """停止を押した直後にまた始めても、作業中のタブがあればそこで続ける（2つのタブで同時に進めると、同じ人を二重に報告する）"""
+    zs = users("zombie1", "zombie2", blocked=True)
+    for u in zs:
+        env.mock.add(u)
+    env.set_zombies(zs)
+    env.start_all_purge()
+    popup = env.storage_page()
+    popup.locator("#all-purge-stop-button").wait_for()
+    # タブが停止に気付くより早く、続けて押す
+    popup.evaluate("() => { for (const id of ['stop-button', 'button']) document.getElementById(`all-purge-${id}`).click(); }")
+    wait_until(env.all_purge_stopped, 40, "最後まで進む")
+    assert env.zombie_ids() == [] and reported_handles(env) == ["zombie1", "zombie2"]
+    assert len([p for p in env.ctx.pages if p.url.startswith("https://x.com/")]) == 1, "タブが増えた"
+
+
+def test_hide_during_all_purge(env: Env) -> None:
+    """一括通報の途中で、別のタブで非表示ボタンを続けて押しても、リストの書き込みがぶつからず、全員が残らず通報される"""
+    listed = users("zombie1", "zombie2", "zombie3", blocked=True)
+    hidden = [MockUser(f"new{i}", "", str(2000 + i)) for i in range(6)]
+    for u in (*listed, *hidden):
+        env.mock.add(u)
+    env.set_zombies(listed)
+    home = env.new_page()
+    home.goto("https://x.com/home")
+    home.locator("img.hide-button:visible").first.wait_for()
+    env.start_all_purge()
+    for u in hidden:
+        home.locator("article").filter(has_text=f"@{u.handle}").locator("img.hide-button").click()
+        pause(0.8)
+    wait_until(env.all_purge_stopped, 100, "最後まで進む")
+    assert env.zombie_ids() == []
+    assert sorted(reported_handles(env)) == sorted(u.handle for u in (*listed, *hidden))
+
+
+def test_all_purge_goes_past_failing_person(env: Env) -> None:
+    """1人だけがいつまでも読み込めなくても、ほかの人は先に通報する。その人もあきらめずに試し続け、読み込めるようになったら通報する"""
+    check_failing_person(env, "error")
+
+
+def test_all_purge_goes_past_refused_person(env: Env) -> None:
+    """1人のページだけがいつもブラウザのエラー画面になる場合も、同じようにほかの人から進める"""
+    check_failing_person(env, "refused")
+
+
+def check_failing_person(env: Env, page_load: PageLoad) -> None:
+    failing, *rest = zs = users("failing", "zombie1", "zombie2", blocked=True)
+    failing.page_load = page_load
+    for u in zs:
+        env.mock.add(u)
+    env.set_zombies(zs)
+    env.start_all_purge()
+    if page_load == "refused":
+        env.watch_often()
+    wait_until(lambda: env.zombie_ids() == ["@failing"], 60, "ほかの人が通報される")
+    tried = opened_handles(env).count("failing")
+    wait_until(lambda: opened_handles(env).count("failing") >= tried + 3, 60, "残った人を試し続ける")
+    assert not env.all_purge_stopped() and sorted(reported_handles(env)) == [u.handle for u in rest]
+    failing.page_load = "ok"
+    wait_until(env.all_purge_stopped, 40, "最後まで進む")
+    assert env.zombie_ids() == [] and reported_handles(env)[-1] == "failing"
+
+
+def test_all_purge_revives_refused_page(env: Env) -> None:
+    """最初のページから断られてブラウザのエラー画面になっても、見張り役が開き直して進める"""
+    zs = users("zombie1", "zombie2", "zombie3", blocked=True)
+    for u in zs:
+        env.mock.add(u)
+    env.mock.next_loads = ["refused"] * 2
+    env.set_zombies(zs)
+    page = env.start_all_purge()
+    env.watch_often()
+    wait_until(env.all_purge_stopped, 100, "最後まで進む")
+    assert env.zombie_ids() == [] and reported_handles(env) == ["zombie1", "zombie2", "zombie3"]
+    # 終わった後のタブは読み込み直さない
+    loads = len(env.mock.page_loads)
+    pause(4)
+    assert len(env.mock.page_loads) == loads and "完了" in notification(page)
+
+
+def test_all_purge_resumes_after_extension_update(env: Env) -> None:
+    """一括通報の途中で拡張機能が更新されても、見張り役がタブを読み込み直して続きから進む"""
+    zs = users("zombie1", "zombie2", "zombie3", blocked=True)
+    for u in zs:
+        env.mock.add(u)
+    env.mock.rate_limits = 1
+    env.set_zombies(zs)
+    page = env.start_all_purge()
+    wait_until(lambda: "リトライします" in notification(page), 40, "やり直すまで待っている")
+    # 拡張機能のページも閉じるので、待機に使うページを替える
+    _pump[:] = [page]
+    env.storage_page().evaluate("() => setTimeout(() => chrome.runtime.reload(), 0)")
+    pause(1.5)
+    env.watch_often()
+    wait_until(env.all_purge_stopped, 60, "最後まで進む")
+    assert env.zombie_ids() == [] and sorted(reported_handles(env)) == ["zombie1", "zombie2", "zombie3"]
+
+
+def test_all_purge_resumes_after_login(env: Env) -> None:
+    """途中でログアウトされたら、ログインされるまで待って続きから進む。その間に、見えない人を消えた人と取り違えない"""
+    zs = users("zombie1", "zombie2", "zombie3", blocked=True)
+    for u in zs:
+        env.mock.add(u)
+    env.set_zombies(zs)
+    page = env.start_all_purge()
+    wait_until(lambda: len(env.zombie_ids()) <= 2, 40, "1人目が通報される")
+    rest = env.zombie_ids()
+    env.set_account("loggedOut")
+    wait_until(lambda: "ログインか本人確認を求められています" in notification(page), 60, "ログインを求める表示")
+    loads = len(env.mock.page_loads)
+    pause(3)
+    assert len(env.mock.page_loads) == loads, "ログインの邪魔になるので、待っている間はページを移動しない"
+    assert set(env.zombie_ids()) <= set(rest) and not env.all_purge_stopped()
+    # 同じタブで、ログインの画面からホームへ移ったことにする
+    env.set_account("ok")
+    page.goto("https://x.com/home", wait_until="commit")
+    wait_until(env.all_purge_stopped, 60, "最後まで進む")
+    assert env.zombie_ids() == [] and sorted(reported_handles(env)) == ["zombie1", "zombie2", "zombie3"]
+
+
+def test_all_purge_resumes_after_unlock(env: Env) -> None:
+    """アカウントがロックされ、本人確認の画面へ移されたら、確認が済むまで待って続きから進む"""
+    zs = users("zombie1", "zombie2", "zombie3", blocked=True)
+    for u in zs:
+        env.mock.add(u)
+    env.set_zombies(zs)
+    page = env.start_all_purge()
+    wait_until(lambda: len(env.zombie_ids()) <= 2, 40, "1人目が通報される")
+    env.set_account("locked")
+    wait_until(lambda: urlparse(page.url).path == LOCKED_PATH, 60, "本人確認の画面へ移される")
+    wait_until(lambda: "ログインか本人確認を求められています" in notification(page), 20, "本人確認を求める表示")
+    pause(3)
+    assert urlparse(page.url).path == LOCKED_PATH and not env.all_purge_stopped()
+    env.set_account("ok")
+    page.goto("https://x.com/home", wait_until="commit")
+    wait_until(env.all_purge_stopped, 60, "最後まで進む")
+    assert env.zombie_ids() == [] and sorted(reported_handles(env)) == ["zombie1", "zombie2", "zombie3"]
+
+
+def test_finished_tab_does_not_restart(env: Env) -> None:
+    """終わった後のタブを読み込み直しても、一括通報を始めない（別のタブと同時に進めると、同じ人を二重に報告する）"""
+    zs = users("zombie1", "zombie2", blocked=True)
+    for u in zs:
+        env.mock.add(u)
+    env.set_zombies(zs[:1])
+    page = env.start_all_purge()
+    wait_until(env.all_purge_stopped, 40, "最後まで進む")
+    wait_until(lambda: "完了" in notification(page), 5, "完了の表示")
+    env.set_zombies(zs[1:])
+    env.storage_set({"allPurgeRunningKey": True})
+    page.reload()
+    pause(4)
+    assert reported_handles(env) == ["zombie1"] and env.zombie_ids() == ["@zombie2"]
 
 
 def test_all_purge_stop_flag(env: Env) -> None:
@@ -476,7 +795,7 @@ def test_reload_on_load_error(env: Env) -> None:
     """作業用タブでページを読み込めなかったときだけ再読み込みする"""
     for u in users("zombie1", blocked=True):
         env.mock.add(u)
-    env.mock.load_errors = 1
+    env.mock.next_loads = ["error"]
     env.set_zombies(users("zombie1"))
     page = env.new_page()
     page.goto("https://x.com/zombie1/status/1000?purge-zombie=%40zombie1")
@@ -636,42 +955,47 @@ def test_all_purge_skips_unknown(env: Env) -> None:
     wait_until(lambda: "1人はリストに残しています" in notification(page), 5, "残した人数の表示")
 
 
-def test_all_purge_stops_after_skips(env: Env) -> None:
-    """続けて15人見つけられなければ X の画面が変わったとみなして止める。誰もリストから外さない"""
-    zs = [MockUser(f"u{i}", "", str(3000 + i), blocked=True, tombstone=BLOCKED_REPLY) for i in range(17)]
+def test_all_purge_many_unknown(env: Env) -> None:
+    """対象の見つからない人が何人続いても止まらず、残りの人を通報する。見つからない人はリストに残す（以前は15人で止めていた）"""
+    unknown = [MockUser(f"u{i}", "", str(3000 + i), blocked=True, tombstone=BLOCKED_REPLY) for i in range(17)]
+    zs = [*unknown, *users("zombie1", blocked=True)]
     for u in zs:
         env.mock.add(u)
     env.set_zombies(zs)
-    env.storage_page().reload()
     page = env.start_all_purge()
-    wait_until(env.all_purge_stopped, 60, "一括通報が止まる")
-    assert env.zombie_ids() == [f"@u{i}" for i in (15, 16, *range(15))]
-    wait_until(lambda: "一括通報を停止しました" in notification(page), 5, "停止の表示")
+    wait_until(env.all_purge_stopped, 90, "最後まで進む")
+    assert reported_handles(env) == ["zombie1"]
+    assert sorted(env.zombie_ids()) == sorted(f"@{u.handle}" for u in unknown)
+    wait_until(lambda: "17人はリストに残しています" in notification(page), 5, "残した人数の表示")
 
 
 def test_hidden_tab_keeps_zombie(env: Env) -> None:
-    """背面のタブでは X の描画が途中で止まることがあるので、「凍結された」などの文言があってもリストから外さない"""
+    """背面のタブでは X の描画が途中で止まることがあるので、「凍結された」などの文言があってもリストから外さず、
+    あきらめもしない。表に出たら続きから進む"""
     gone = MockUser("gone", "", "3000", blocked=True, tombstone="凍結されたアカウントによるポストです。")
     rest = users("zombie1", blocked=True)
     for u in (gone, *rest):
         env.mock.add(u)
     env.set_zombies([gone, *rest])
-    env.storage_page().reload()
-    env.start_all_purge()
-    wait_until(env.all_purge_stopped, 30, "最後まで進む")
-    assert env.zombie_ids() == ["@gone"]
-    assert [r["user"] for r in env.mock.events_of("report")] == ["zombie1"]
+    page = env.start_all_purge()
+    # 表に出ているときは3回であきらめる。本物の新UIでは、1回に15秒かかる
+    wait_until(lambda: opened_handles(env).count("gone") >= 4, 90, "見つからない人を試し続ける")
+    assert env.zombie_ids() == ["@gone"] and not env.all_purge_stopped()
+    assert reported_handles(env) == ["zombie1"]
+    page.evaluate("() => sessionStorage.setItem('zh-test-visible', '1')")
+    wait_until(env.all_purge_stopped, 40, "表に出たら最後まで進む")
+    assert env.zombie_ids() == []
 
 
 def test_blank_page_keeps_zombie(env: Env) -> None:
     """空のページしか返らないときは、リストから外さずに読み込み直す"""
     zs = users("zombie1", blocked=True)
     env.mock.add(zs[0])
-    env.mock.blank_pages = 1
+    env.mock.next_loads = ["blank"]
     env.set_zombies(zs)
     page = env.new_page()
     page.goto("https://x.com/zombie1/status/1000?purge-zombie=%40zombie1")
-    wait_until(lambda: "再読み込みします" in notification(page), 25, "再読み込みの表示")
+    wait_until(lambda: "リトライします" in notification(page), 25, "やり直すまで待っている")
     assert env.zombie_ids() == ["@zombie1"]
     wait_until(lambda: env.zombie_ids() == [], 30, "読み込み直して通報される")
     assert len(env.mock.events_of("report")) == 1
@@ -681,13 +1005,13 @@ def test_reload_waits_longer(env: Env) -> None:
     """読み込みが止められている間は、間隔を延ばしながら読み込み直す（1.7 は待たずに41回繰り返して止まっていた）"""
     zs = users("zombie1", blocked=True)
     env.mock.add(zs[0])
-    env.mock.load_errors = 2
+    env.mock.next_loads = ["error"] * 2
     env.set_zombies(zs)
     page = env.new_page()
     page.goto("https://x.com/zombie1/status/1000?purge-zombie=%40zombie1")
-    wait_until(lambda: env.zombie_ids() == [], 60, "読み込めるようになったら通報される")
+    wait_until(lambda: env.zombie_ids() == [], 70, "読み込めるようになったら通報される")
     first, second = (b - a for a, b in zip(env.mock.load_times, env.mock.load_times[1:]))
-    assert first >= 5 and second >= 15, env.mock.load_times
+    assert first >= 10 and second >= 20, env.mock.load_times
 
 
 # 画面が暗くなったか・確認画面が見えたか・スクロールバーが消えたかを、描画のたびに記録する
@@ -1042,6 +1366,18 @@ def test_trash_does_not_block_unblocked_user(env: Env) -> None:
     assert not env.mock.events_of("block")
 
 
+def test_trash_retries_until_accepted(env: Env) -> None:
+    """ゴミ箱でのブロック解除も、断られたら、できるまでやり直す（以前は、断られても「解除した」と表示していた）"""
+    for u in users("zombie1", blocked=True):
+        env.mock.add(u)
+    env.mock.block_limits = 3
+    page = env.new_page()
+    page.goto("https://x.com/zombie1/status/1000?remove-zombie=%40zombie1")
+    wait_until(lambda: "ブロックを解除し、" in notification(page), 60, "解除できた旨の表示")
+    assert not env.mock.user("zombie1").blocked and not blocked_handles(env)
+    assert retry_waits(page) == [10, 20, 40]
+
+
 def test_popup_clear_all(env: Env) -> None:
     env.set_zombies(users("zombie1", "zombie2"))
     popup = env.storage_page()
@@ -1111,8 +1447,22 @@ TESTS: dict[Screen, list[Test]] = {
         test_purge_selects_spam,
         test_purge_blocks_if_not_blocked,
         test_all_purge,
-        test_all_purge_stops_when_no_spam_option,
-        test_all_purge_stops_when_rejected,
+        test_all_purge_without_spam_option,
+        test_all_purge_retries_until_accepted,
+        test_all_purge_retries_every_limit,
+        test_all_purge_retries_when_not_answered,
+        test_all_purge_outlasts_long_limit,
+        test_all_purge_outlasts_unknown_failure,
+        test_all_purge_stops_while_waiting,
+        test_restart_uses_working_tab,
+        test_hide_during_all_purge,
+        test_all_purge_goes_past_failing_person,
+        test_all_purge_goes_past_refused_person,
+        test_all_purge_revives_refused_page,
+        test_all_purge_resumes_after_extension_update,
+        test_all_purge_resumes_after_login,
+        test_all_purge_resumes_after_unlock,
+        test_finished_tab_does_not_restart,
         test_all_purge_stop_flag,
         test_reload_on_load_error,
         test_all_purge_renamed,
@@ -1126,7 +1476,7 @@ TESTS: dict[Screen, list[Test]] = {
         test_other_tombstones_are_not_target,
         test_all_purge_unavailable_in_thread,
         test_all_purge_skips_unknown,
-        test_all_purge_stops_after_skips,
+        test_all_purge_many_unknown,
         test_hidden_tab_keeps_zombie,
         test_blank_page_keeps_zombie,
         test_reload_waits_longer,
@@ -1147,6 +1497,7 @@ TESTS: dict[Screen, list[Test]] = {
         test_hide_in_two_tabs,
         test_popup_trash_removes_then_unblocks,
         test_trash_does_not_block_unblocked_user,
+        test_trash_retries_until_accepted,
         test_popup_clear_all,
         test_popup_escapes_html,
         test_popup_fits_long_names,
@@ -1157,7 +1508,16 @@ TESTS: dict[Screen, list[Test]] = {
         test_hide_button_following_confirm,
         test_purge_selects_spam,
         test_purge_blocks_if_not_blocked,
-        test_all_purge_stops_when_rejected,
+        test_all_purge_retries_until_accepted,
+        test_all_purge_retries_every_limit,
+        test_all_purge_retries_when_not_answered,
+        test_all_purge_outlasts_long_limit,
+        test_all_purge_goes_past_failing_person,
+        test_all_purge_goes_past_refused_person,
+        test_all_purge_revives_refused_page,
+        test_all_purge_resumes_after_login,
+        test_all_purge_resumes_after_unlock,
+        test_finished_tab_does_not_restart,
         test_all_purge_renamed,
         test_purge_edited_post,
         test_trash_unblocks_renamed,
@@ -1183,13 +1543,17 @@ TESTS: dict[Screen, list[Test]] = {
         test_hide_in_two_tabs,
         test_popup_trash_removes_then_unblocks,
         test_trash_does_not_block_unblocked_user,
+        test_trash_retries_until_accepted,
     ],
 }
 # X の画面に関係しないか、本物の新UIでは再現できないか、時間がかかりすぎるもの
 MOCK_ONLY: tuple[Test, ...] = (
     test_hide_in_a_row_ignores_other_content,
     test_hide_after_extension_update,
-    test_all_purge_stops_after_skips,
+    test_all_purge_outlasts_long_limit,
+    test_all_purge_outlasts_unknown_failure,
+    test_all_purge_many_unknown,
+    test_all_purge_resumes_after_extension_update,
     test_popup_clear_all,
     test_popup_escapes_html,
     test_popup_fits_long_names,
@@ -1199,11 +1563,15 @@ TESTS["real"] = [test for test in TESTS["new"] if test not in MOCK_ONLY]
 
 def modified_dists(work_dir: Path, is_real: bool) -> dict[Test, Path]:
     """拡張機能に手を加えたコピーで動かすテスト"""
-    # 上限まで待つと数分かかるので、待ち時間を縮める。本物の新UIは表示に数秒かかるので、画面を待つ時間は変えない
-    fast = shorten_countdown(DIST_DIR, work_dir / "fast") if is_real else speed_up(DIST_DIR, work_dir / "fast")
+    # やり直すまでの間隔は2分まで延びるので縮める。本物の新UIは表示に数秒かかるので、画面を待つ時間は変えない
+    parts = ("background",) if is_real else ("content", "background")
+    fast = shorten_countdown(speed_up(DIST_DIR, work_dir / "sped-up", parts), work_dir / "fast")
     # ヘッドレスのブラウザではタブが背面にならないので、背面にあるように見せる
-    hidden = prepend_script(
-        fast, work_dir / "hidden", 'Object.defineProperty(document, "visibilityState", { get: () => "hidden" });')
+    hidden = prepend_script(fast, work_dir / "hidden", """Object.defineProperty(document, "visibilityState", {
+  get: () => sessionStorage.getItem("zh-test-visible") ? "visible" : "hidden",
+});""")
+    # 見張り役だけを速くする
+    quick_watch = speed_up(DIST_DIR, work_dir / "quick-watch", ("background",))
     slow_storage = prepend_script(DIST_DIR, work_dir / "slow-storage", """{
   const get = chrome.storage.local.get.bind(chrome.storage.local);
   chrome.storage.local.get = async (...args) => {
@@ -1213,8 +1581,18 @@ def modified_dists(work_dir: Path, is_real: bool) -> dict[Test, Path]:
   };
 }""")
     return {
-        test_all_purge_stops_after_skips: fast,
-        test_all_purge_stops_when_rejected: fast,
+        test_all_purge_without_spam_option: fast,
+        test_all_purge_retries_until_accepted: fast,
+        test_all_purge_retries_every_limit: fast,
+        test_all_purge_outlasts_long_limit: fast,
+        test_all_purge_outlasts_unknown_failure: fast,
+        test_all_purge_goes_past_failing_person: fast,
+        test_all_purge_goes_past_refused_person: fast,
+        test_hide_during_all_purge: slow_storage,
+        test_all_purge_revives_refused_page: fast,
+        test_all_purge_many_unknown: fast,
+        test_all_purge_resumes_after_extension_update: quick_watch,
+        test_trash_retries_until_accepted: fast,
         test_hidden_tab_keeps_zombie: hidden,
         test_hide_with_slow_storage: slow_storage,
     }

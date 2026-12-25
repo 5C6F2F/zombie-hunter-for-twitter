@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import parse_qs, urlparse
 
-from mock_x import BLOCKED_REPLY, MockUser, MockX
+from mock_x import BLOCKED_REPLY, LOCKED_PATH, MockUser, MockX
 
 type Json = None | bool | int | float | str | list[Json] | dict[str, Json]
 type JsonObject = dict[str, Json]
@@ -44,6 +44,10 @@ class ApiResponse:
 
 # 実際の X がアクセスを制限しているときの応答
 RATE_LIMITED = ApiResponse({"errors": [{"code": 88, "message": "Rate limit exceeded"}]}, 429)
+# ログアウトされているときと、アカウントがロックされているときの応答。ロックでは、X が bounce_location へ移る
+LOGGED_OUT = ApiResponse({"errors": [{"code": 32, "message": "Could not authenticate you."}]}, 401)
+LOCKED = ApiResponse({"errors": [{"code": 326, "message": "To protect our users from spam and other malicious activity, "
+                                  "this account is temporarily locked.", "bounce_location": LOCKED_PATH}]}, 403)
 # 利用状況の送信やフォローなど、用意していない操作への応答。X の画面には失敗した旨が出るだけで済む
 NOT_SUPPORTED = ApiResponse({}, 404)
 
@@ -258,6 +262,15 @@ QUERIES: dict[str, Callable[[MockX, JsonObject], JsonObject]] = {
 POST_QUERIES = ("TweetDetail", "TweetResultByRestId")
 
 
+def query_name(url: str) -> str | None:
+    found = re.search(r"/graphql/[\w-]+/(\w+)$", urlparse(url).path)
+    return found[1] if found else None
+
+
+def is_post_query(url: str) -> bool:
+    return query_name(url) in POST_QUERIES
+
+
 def parse_variables(request: ApiRequest) -> JsonObject:
     in_url = parse_qs(urlparse(request.url).query).get("variables")
     if in_url:
@@ -327,8 +340,13 @@ def report_flow(mock: MockX, request: ApiRequest) -> ApiResponse:
     if "input_flow_data" in body:
         target: dict[str, str] = json.loads(body["input_flow_data"]["requested_variant"])
         reported = mock.find_post(target.get("reported_tweet_id", ""))
-        # プロフィールからの報告など、ポスト以外が対象のものは用意していない
-        return choose_reason(mock, reported) if reported else NOT_SUPPORTED
+        if reported is None:
+            # プロフィールからの報告など、ポスト以外が対象のものは用意していない
+            return NOT_SUPPORTED
+        if mock.open_limits > 0:
+            mock.record({"type": "openLimited", "user": reported.handle})
+            return RATE_LIMITED
+        return choose_reason(mock, reported)
 
     user = mock.find_post(body["flow_token"])
     if user is None:
@@ -354,15 +372,20 @@ def report_flow(mock: MockX, request: ApiRequest) -> ApiResponse:
 def change_block(mock: MockX, request: ApiRequest, blocked: bool) -> ApiResponse:
     number = parse_qs(request.body)["user_id"][0]
     user = next(user for user in mock.everyone if user_number(user) == number)
+    if mock.block_limits > 0:
+        mock.record({"type": "blockLimited", "user": user.handle, "blocked": blocked})
+        return RATE_LIMITED
     mock.record({"type": "block", "user": user.handle, "blocked": blocked})
     return ApiResponse({"id_str": number, "screen_name": user.handle, "blocking": blocked})
 
 
 def respond(mock: MockX, request: ApiRequest) -> ApiResponse:
-    path = urlparse(request.url).path
-    query = re.search(r"/graphql/[\w-]+/(\w+)$", path)
+    if mock.account != "ok":
+        return LOGGED_OUT if mock.account == "loggedOut" else LOCKED
+    query = query_name(request.url)
     if query:
-        return answer_query(mock, query[1], request)
+        return answer_query(mock, query, request)
+    path = urlparse(request.url).path
     if path.endswith("/report/flow.json"):
         return report_flow(mock, request)
     if path.endswith("/blocks/create.json"):

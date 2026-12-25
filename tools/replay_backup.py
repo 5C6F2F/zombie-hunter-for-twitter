@@ -4,6 +4,7 @@
 2. 同じ状態を模擬 X（tools/mock_x.py）に作り、ポップアップの「インポート」「通報開始」から動かす
    - 全員分を読み込み、最初の数人を実際と同じ速さで処理する
    - 全員を分担し、待ち時間を縮めて最後まで処理する
+   - 最初の数十人を、途中で何度もアクセスを制限されることにして、最後まで処理する
 
     .venv/bin/python tools/replay_backup.py zombie-hunter-backup.json
     .venv/bin/python tools/replay_backup.py zombie-hunter-backup.json --refresh   # 状態を調べ直す
@@ -12,6 +13,7 @@ import argparse
 import http.client
 import json
 import os
+import random
 import sys
 import tempfile
 import threading
@@ -22,17 +24,18 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import urlencode
 
-from common import DIST_DIR, OUT_DIR, build_extension, speed_up
-from e2e import notification, open_env, pause, wait_until
-from mock_x import BLOCKED_REPLY, MockUser, Mode
+from common import DIST_DIR, OUT_DIR, build_extension, shorten_countdown, speed_up
+from e2e import notification, open_env, pause, reported_handles, shown_notifications, wait_until
+from mock_x import BLOCKED_REPLY, MockUser, MockX, Mode
 
 MODES: tuple[Mode, ...] = ("new", "old")
 OEMBED_HOST = "publish.x.com"
 OEMBED_WORKERS = 4
 SHARDS_PER_MODE = 8
 # ほとんどは待ち時間なので、CPU の数より少し多く動かす
-BROWSERS = min(len(MODES) * (SHARDS_PER_MODE + 1), max(1, (os.cpu_count() or 2) * 3 // 2))
+BROWSERS = min(len(MODES) * (SHARDS_PER_MODE + 2), max(1, (os.cpu_count() or 2) * 3 // 2))
 REALTIME_COUNT = 12
+LIMITED_COUNT = 40
 
 # 実際の画面の文言は理由ごとに違い、API からは分からないので、ありうるものを順に割り当てる。
 # None は「このポストは存在しません」だけのページ
@@ -137,9 +140,27 @@ def make_cases(entries: list[dict[str, str]], states: dict[str, PostState]) -> l
     return [make(entry) for entry in entries]
 
 
-def replay(mode: Mode, cases: list[Case], dist: Path, stop_after: int | None = None) -> list[str]:
+def limit_sometimes(mock: MockX) -> None:
+    """ときどき、どこかの操作が何回か続けて断られることにする"""
+    count = random.randint(1, 4)
+    match random.randrange(12):
+        case 0:
+            mock.rate_limits = count
+        case 1:
+            mock.open_limits = count
+        case 2:
+            mock.block_limits = count
+        case 3:
+            mock.next_loads = ["error"] * count
+        case 4:
+            mock.next_loads = ["blank"]
+        case _:
+            pass
+
+
+def replay(mode: Mode, cases: list[Case], dist: Path, stop_after: int | None = None, is_limited: bool = False) -> list[str]:
     """読み込みから一括通報まで動かし、期待と違うところを返す。stop_after 人を処理したら「通報停止」を押す"""
-    label = f"{mode} {cases[0].entry['id']}〜"
+    label = f"{mode} {cases[0].entry['id']}〜{'（制限あり）' if is_limited else ''}"
     with open_env(mode, dist) as env:
         env.mock.thread_size = 4
         # ID を変えた後の名前が別の人の以前の名前と重なることがあるので、ポスト番号で登録する
@@ -157,9 +178,16 @@ def replay(mode: Mode, cases: list[Case], dist: Path, stop_after: int | None = N
         else:
             # 待ち時間を縮めた拡張機能に合わせて、模擬 X の待ち時間も縮める
             env.mock.menu_load_ms //= 10
+            env.mock.button_delay_ms //= 10
             # ポップアップを開いたままだと、1人進むごとに一覧を描き直して遅くなる
             env.storage_page().goto(env.popup_url.replace("popup.html", "popup.css"))
-            wait_until(env.all_purge_stopped, 400, "最後まで進む")
+
+            def is_finished() -> bool:
+                if is_limited:
+                    limit_sometimes(env.mock)
+                return env.all_purge_stopped()
+
+            wait_until(is_finished, 400, "最後まで進む")
         pause(0.5)
 
         rest = env.zombie_ids()
@@ -168,8 +196,14 @@ def replay(mode: Mode, cases: list[Case], dist: Path, stop_after: int | None = N
             cases[:next(i for i, c in enumerate(cases) if c.entry["id"] == rest[0])]
         expected_reports = [c.user.handle for c in done if not c.user.unavailable and c.user.tombstone is None]
         expected_rest = [c.entry["id"] for c in cases if c not in done] + [i for i in kept if i in {c.entry["id"] for c in done}]
-        reports = [str(e["user"]) for e in env.mock.events_of("report")]
+        reports = reported_handles(env)
         problems: list[str] = []
+        if is_limited:
+            # 断られた人は後に回るので、順番は変わる
+            reports, expected_reports, rest, expected_rest = map(sorted, (reports, expected_reports, rest, expected_rest))
+            waits = sum("リトライします" in text for text in shown_notifications(page))
+            if waits < 10:
+                problems.append(f"{label}: 制限が再現されていない（待ったのは{waits}回）")
         if reports != expected_reports:
             problems.append(f"{label}: 通報 {len(reports)}件（期待 {len(expected_reports)}件）"
                             f" 差分 {sorted(set(reports) ^ set(expected_reports))[:5]}")
@@ -197,10 +231,12 @@ def main() -> None:
     build_extension()
     started = time.time()
     with tempfile.TemporaryDirectory(prefix="zh-replay-") as tmp, ProcessPoolExecutor(BROWSERS) as pool:
-        fast = speed_up(DIST_DIR, Path(tmp) / "extension")
+        fast = speed_up(DIST_DIR, Path(tmp) / "fast")
+        without_waits = shorten_countdown(fast, Path(tmp) / "without-waits")
         size = -(-len(cases) // SHARDS_PER_MODE)
         shards = [cases[i:i + size] for i in range(0, len(cases), size)]
         jobs = [pool.submit(replay, mode, cases, DIST_DIR, REALTIME_COUNT) for mode in MODES] + \
+               [pool.submit(replay, mode, cases[:LIMITED_COUNT], without_waits, is_limited=True) for mode in MODES] + \
                [pool.submit(replay, mode, shard, fast) for shard in shards for mode in MODES]
         problems = [problem for job in jobs for problem in job.result()]
 

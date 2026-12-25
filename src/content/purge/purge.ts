@@ -1,9 +1,9 @@
-// 通報処理: 対象のポストを探す → スパムとして報告する → ブロック済みか確かめる
+// 通報処理: ブロックしていなければブロックする → スパムとして報告する
+// 途中で制限されると最初からやり直すので、同じ人を二重に報告しないよう、報告は必ず最後にする
 import { failure, Result, success } from "../../lib/result.ts";
 import { sleep } from "../../lib/lib.ts";
 import { click, pressEscape } from "../lib.ts";
 import {
-  BlockError,
   closeMenu,
   findOpenMenu,
   findReportMenuItem,
@@ -13,27 +13,21 @@ import { getPostAuthor } from "../post.ts";
 import { Target, waitForTargetPost } from "../target.ts";
 import { setTargetBlockState } from "../targetBlock.ts";
 import { isRetryable, PurgeError } from "./errors.ts";
-import {
-  maxRateLimitRetries,
-  submitSpamReport,
-  waitRateLimit,
-  waitReportDialog,
-} from "./report.ts";
+import { submitSpamReport } from "./report.ts";
 
 const findPostTimeoutMs = 15000;
-const maxReportRetries = 2;
+const maxQuickRetries = 2;
 
-export type BlockOutcome =
+export type PurgeSuccess =
+  /** 新しくブロックした。旧UIはブロックするとホームへ移るので、報告するにはページを開き直す */
   | { readonly kind: "Blocked" }
-  | { readonly kind: "AlreadyBlocked" }
-  /** 報告後にポストが表示されなくなった等で確かめられなかった */
-  | { readonly kind: "Unknown"; readonly reason: BlockError | "PostNotFound" };
-
-export type PurgeSuccess = {
-  readonly block: BlockOutcome;
-  /** いまのユーザーID。登録した後に変更されていることがある */
-  readonly currentId: string | null;
-};
+  | {
+    readonly kind: "Reported";
+    /** いまのユーザーID。登録した後に変更されていることがある */
+    readonly currentId: string | null;
+    /** メニューにブロックの項目がなければ、ブロックせずに報告だけする */
+    readonly isBlocked: boolean;
+  };
 
 /** 成功したら、報告したポストの投稿者のIDを返す */
 async function reportOnce(
@@ -57,72 +51,61 @@ async function reportOnce(
   }
   click(reportItem);
 
-  if (!(await waitReportDialog())) {
-    return failure({ kind: "ReportDialogNotOpened" });
-  }
   const submitted = await submitSpamReport();
   return submitted.isSuccess ? success(currentId) : submitted;
 }
 
-async function report(
-  target: Target,
+/** すぐにやり直せば成功しうる失敗なら、少し待ってやり直す */
+async function retryQuickly<T>(
+  action: () => Promise<Result<T, PurgeError>>,
   retries = 0,
-  rejections = 0,
-): Promise<Result<string | null, PurgeError>> {
-  const result = await reportOnce(target);
-  if (result.isSuccess) {
+): Promise<Result<T, PurgeError>> {
+  const result = await action();
+  if (
+    result.isSuccess || !isRetryable(result.error) || retries >= maxQuickRetries
+  ) {
     return result;
   }
-
-  if (result.error.kind === "ReportRejected") {
-    if (rejections >= maxRateLimitRetries) {
-      return failure({ kind: "RateLimited" });
-    }
-    await waitRateLimit();
-    return await report(target, retries, rejections + 1);
-  }
-
-  if (!isRetryable(result.error) || retries >= maxReportRetries) {
-    return result;
-  }
-  console.warn(`Report retry ${retries + 1}:`, result.error);
-  // 開いたままのメニューやダイアログを閉じてからやり直す
-  if (findOpenMenu()) {
-    pressEscape(findOpenMenu() ?? document);
+  console.warn(`Quick retry ${retries + 1}:`, result.error);
+  // 開いたままのメニューを閉じてからやり直す
+  const menu = findOpenMenu();
+  if (menu) {
+    pressEscape(menu);
   }
   await sleep(500);
-  return await report(target, retries + 1, rejections);
+  return await retryQuickly(action, retries + 1);
 }
 
-/** 非表示ボタンを押した時点でブロックしているはずなので、ここでは確認と取りこぼしの補完だけ */
-async function ensureBlocked(target: Target): Promise<BlockOutcome> {
-  const result = await setTargetBlockState(target, "blocked", 5000);
-  if (result.isSuccess) {
-    return result.value === "changed"
-      ? { kind: "Blocked" }
-      : { kind: "AlreadyBlocked" };
-  }
-  switch (result.error.kind) {
-    case "PostUnavailable":
-    case "PageNotLoaded":
-    case "PostNotFound":
-      return { kind: "Unknown", reason: "PostNotFound" };
-    default:
-      return { kind: "Unknown", reason: result.error.kind };
-  }
-}
-
+/**
+ * hasTriedBlock は、この人をブロックする操作を前に済ませたか。
+ * それでもブロックされていなければ、受け付けられていない。
+ */
 export async function purge(
   target: Target,
+  hasTriedBlock: boolean,
 ): Promise<Result<PurgeSuccess, PurgeError>> {
-  const reported = await report(target);
-  if (!reported.isSuccess) {
-    return reported;
+  // 非表示ボタンを押した時点でブロックしているはずなので、ふつうは確かめるだけになる
+  const block = await retryQuickly(() =>
+    setTargetBlockState(target, "blocked", findPostTimeoutMs)
+  );
+  if (block.isSuccess && block.value === "changed") {
+    return hasTriedBlock
+      ? failure({ kind: "BlockRejected" })
+      : success({ kind: "Blocked" });
   }
-  // 報告画面が閉じきる前にメニューを開こうとすると失敗するので少し待つ
-  await sleep(1000);
-  return success({
-    block: await ensureBlocked(target),
-    currentId: reported.value,
-  });
+  if (!block.isSuccess && !cannotBeBlocked(block.error)) {
+    return block;
+  }
+
+  const reported = await retryQuickly(() => reportOnce(target));
+  return reported.isSuccess
+    ? success({
+      kind: "Reported",
+      currentId: reported.value,
+      isBlocked: block.isSuccess,
+    })
+    : reported;
 }
+
+const cannotBeBlocked = (error: PurgeError): boolean =>
+  error.kind === "Block" && error.error === "BlockMenuItemNotFound";

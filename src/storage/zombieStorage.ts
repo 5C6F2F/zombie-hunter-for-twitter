@@ -23,34 +23,41 @@ export async function saveZombiesToStorage(
 }
 
 /**
- * 1人だけリストに加える。
- * 他のタブで追加・削除された分を上書きしないよう、保存の直前に読み直す。
+ * リストを読み直して書き換える。
+ * 一括通報をしながら別のタブで非表示ボタンを押しても、互いの変更を上書きしないよう、X のタブどうしで順番に行う。
  */
-export async function addZombieToStorage(user: User): Promise<void> {
-  const zombies = new ZombiesMap(await fetchZombiesFromStorage());
-  zombies.add(user);
-  await saveZombiesToStorage(zombies.values());
+async function updateZombiesInStorage(
+  change: (zombies: Zombie[]) => Iterable<Zombie>,
+): Promise<void> {
+  await navigator.locks.request("zombie-hunter-list", async () => {
+    await saveZombiesToStorage(change(await fetchZombiesFromStorage()));
+  });
 }
 
-/**
- * 1人だけリストから外す。
- * 他のタブで追加された分を上書きしないよう、保存の直前に読み直す。
- */
+/** 1人だけリストに加える */
+export async function addZombieToStorage(user: User): Promise<void> {
+  await updateZombiesInStorage((zombies) => {
+    const updated = new ZombiesMap(zombies);
+    updated.add(user);
+    return updated.values();
+  });
+}
+
+const hasId = (id: string) => (zombie: Zombie): boolean =>
+  zombie.id.toLowerCase() === id.toLowerCase();
+
+/** 1人だけリストから外す */
 export async function removeZombieFromStorage(id: string): Promise<void> {
-  const zombies = await fetchZombiesFromStorage();
-  const lowerId = id.toLowerCase();
-  await saveZombiesToStorage(
-    zombies.filter((zombie) => zombie.id.toLowerCase() !== lowerId),
+  const isTarget = hasId(id);
+  await updateZombiesInStorage((zombies) =>
+    zombies.filter((zombie) => !isTarget(zombie))
   );
 }
 
-/** 通報できなかった人をリストの最後に回す。次に一括通報を始めたとき、まだ試していない人から進められるようにする */
+/** 通報できなかった人をリストの最後に回し、ほかの人から進められるようにする */
 export async function moveZombieToEndInStorage(id: string): Promise<void> {
-  const zombies = await fetchZombiesFromStorage();
-  const lowerId = id.toLowerCase();
-  const isTarget = (zombie: Zombie): boolean =>
-    zombie.id.toLowerCase() === lowerId;
-  await saveZombiesToStorage([
+  const isTarget = hasId(id);
+  await updateZombiesInStorage((zombies) => [
     ...zombies.filter((zombie) => !isTarget(zombie)),
     ...zombies.filter(isTarget),
   ]);
