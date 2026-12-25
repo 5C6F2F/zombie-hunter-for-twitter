@@ -8,14 +8,20 @@ import {
   findOpenMenu,
   findReportMenuItem,
   openPostMenu,
-  setBlockState,
 } from "../menu.ts";
-import { waitForUserPost } from "../target.ts";
+import { getPostAuthor } from "../post.ts";
+import { Target, waitForTargetPost } from "../target.ts";
+import { setTargetBlockState } from "../targetBlock.ts";
 import { isRetryable, PurgeError } from "./errors.ts";
-import { submitSpamReport, waitReportDialog } from "./report.ts";
+import {
+  maxRateLimitRetries,
+  submitSpamReport,
+  waitRateLimit,
+  waitReportDialog,
+} from "./report.ts";
 
 const findPostTimeoutMs = 15000;
-const maxReportAttempts = 3;
+const maxReportRetries = 2;
 
 export type BlockOutcome =
   | { readonly kind: "Blocked" }
@@ -23,11 +29,21 @@ export type BlockOutcome =
   /** 報告後にポストが表示されなくなった等で確かめられなかった */
   | { readonly kind: "Unknown"; readonly reason: BlockError | "PostNotFound" };
 
-async function reportOnce(id: string): Promise<Result<null, PurgeError>> {
-  const post = await waitForUserPost(id, findPostTimeoutMs);
+export type PurgeSuccess = {
+  readonly block: BlockOutcome;
+  /** いまのユーザーID。登録した後に変更されていることがある */
+  readonly currentId: string | null;
+};
+
+/** 成功したら、報告したポストの投稿者のIDを返す */
+async function reportOnce(
+  target: Target,
+): Promise<Result<string | null, PurgeError>> {
+  const post = await waitForTargetPost(target, findPostTimeoutMs);
   if (!post.isSuccess) {
     return post;
   }
+  const currentId = getPostAuthor(post.value)?.id ?? null;
 
   const opened = await openPostMenu(post.value);
   if (!opened.isSuccess) {
@@ -44,51 +60,69 @@ async function reportOnce(id: string): Promise<Result<null, PurgeError>> {
   if (!(await waitReportDialog())) {
     return failure({ kind: "ReportDialogNotOpened" });
   }
-  return await submitSpamReport();
+  const submitted = await submitSpamReport();
+  return submitted.isSuccess ? success(currentId) : submitted;
 }
 
-async function report(id: string): Promise<Result<null, PurgeError>> {
-  let result = await reportOnce(id);
-  for (
-    let attempt = 1;
-    attempt < maxReportAttempts && !result.isSuccess &&
-    isRetryable(result.error);
-    attempt++
-  ) {
-    console.warn(`Report retry ${attempt}:`, result.error);
-    // 開いたままのメニューやダイアログを閉じてからやり直す
-    if (findOpenMenu()) {
-      pressEscape(findOpenMenu() ?? document);
-    }
-    await sleep(500);
-    result = await reportOnce(id);
+async function report(
+  target: Target,
+  retries = 0,
+  rejections = 0,
+): Promise<Result<string | null, PurgeError>> {
+  const result = await reportOnce(target);
+  if (result.isSuccess) {
+    return result;
   }
-  return result;
+
+  if (result.error.kind === "ReportRejected") {
+    if (rejections >= maxRateLimitRetries) {
+      return failure({ kind: "RateLimited" });
+    }
+    await waitRateLimit();
+    return await report(target, retries, rejections + 1);
+  }
+
+  if (!isRetryable(result.error) || retries >= maxReportRetries) {
+    return result;
+  }
+  console.warn(`Report retry ${retries + 1}:`, result.error);
+  // 開いたままのメニューやダイアログを閉じてからやり直す
+  if (findOpenMenu()) {
+    pressEscape(findOpenMenu() ?? document);
+  }
+  await sleep(500);
+  return await report(target, retries + 1, rejections);
 }
 
 /** 非表示ボタンを押した時点でブロックしているはずなので、ここでは確認と取りこぼしの補完だけ */
-async function ensureBlocked(id: string): Promise<BlockOutcome> {
-  const post = await waitForUserPost(id, 5000);
-  if (!post.isSuccess) {
-    return { kind: "Unknown", reason: "PostNotFound" };
+async function ensureBlocked(target: Target): Promise<BlockOutcome> {
+  const result = await setTargetBlockState(target, "blocked", 5000);
+  if (result.isSuccess) {
+    return result.value === "changed"
+      ? { kind: "Blocked" }
+      : { kind: "AlreadyBlocked" };
   }
-  const result = await setBlockState(post.value, "blocked");
-  if (!result.isSuccess) {
-    return { kind: "Unknown", reason: result.error };
+  switch (result.error.kind) {
+    case "PostUnavailable":
+    case "PageNotLoaded":
+    case "PostNotFound":
+      return { kind: "Unknown", reason: "PostNotFound" };
+    default:
+      return { kind: "Unknown", reason: result.error.kind };
   }
-  return result.value === "changed"
-    ? { kind: "Blocked" }
-    : { kind: "AlreadyBlocked" };
 }
 
 export async function purge(
-  id: string,
-): Promise<Result<BlockOutcome, PurgeError>> {
-  const reported = await report(id);
+  target: Target,
+): Promise<Result<PurgeSuccess, PurgeError>> {
+  const reported = await report(target);
   if (!reported.isSuccess) {
     return reported;
   }
   // 報告画面が閉じきる前にメニューを開こうとすると失敗するので少し待つ
   await sleep(1000);
-  return success(await ensureBlocked(id));
+  return success({
+    block: await ensureBlocked(target),
+    currentId: reported.value,
+  });
 }

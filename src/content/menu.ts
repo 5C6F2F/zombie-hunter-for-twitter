@@ -22,7 +22,11 @@ import {
   pressEscape,
   waitFor,
 } from "./lib.ts";
+import { withHiddenOverlays } from "./overlay.ts";
 import { findMenuButton } from "./post.ts";
+
+// 項目の読み込みには通信が要ることがある
+const menuItemsTimeoutMs = 5000;
 
 export type OpenedMenu = {
   readonly button: HTMLElement;
@@ -44,6 +48,21 @@ export function findOpenMenu(): HTMLElement | null {
     .at(-1) ?? null;
 }
 
+/**
+ * 開いたメニューに項目が表示されるのを待つ。表示される前に閉じたら null。
+ * 新UIは、ページを開いて最初の1回は空のメニューを先に出し、項目を後から読み込む。
+ */
+async function waitForMenuItems(): Promise<HTMLElement | null> {
+  const found = await waitFor<HTMLElement | "closed">(() => {
+    const menu = findOpenMenu();
+    if (!menu) {
+      return "closed";
+    }
+    return menu.querySelector(menuItemSelector) ? menu : null;
+  }, menuItemsTimeoutMs);
+  return found === "closed" ? null : found;
+}
+
 export async function openPostMenu(
   post: HTMLElement,
 ): Promise<Result<OpenedMenu, MenuError>> {
@@ -57,11 +76,15 @@ async function openMenuWith(
   // 描画が間に合わず開かないことがあるので2回まで試す
   for (let attempt = 0; attempt < 2; attempt++) {
     await press(button, () => findOpenMenu() !== null);
-    const menu = await waitFor(findOpenMenu, 1500);
-    if (menu) {
-      return success({ button, menu });
+    if (await waitFor(findOpenMenu, 1500)) {
+      const menu = await waitForMenuItems();
+      if (menu) {
+        return success({ button, menu });
+      }
+      break;
     }
   }
+  await closeMenu({ button });
   return failure("MenuNotOpened");
 }
 
@@ -86,8 +109,15 @@ function menuItems(): HTMLElement[] {
     : [];
 }
 
+/**
+ * 項目の文言。"@ID" は除く。
+ * 除かないと、IDに report や block が入っている人の「@…Reportさんのブロックを解除」などを報告の項目と取り違える。
+ */
+const menuItemLabel = (item: Element): string =>
+  normalizedText(item).replace(/@[A-Za-z0-9_]+/g, "");
+
 const findMenuItem = (pattern: RegExp): HTMLElement | null =>
-  menuItems().find((item) => pattern.test(normalizedText(item))) ?? null;
+  menuItems().find((item) => pattern.test(menuItemLabel(item))) ?? null;
 
 /** 「ブロック」または「ブロック解除」の項目。旧UIはどちらも data-testid='block' */
 export function findBlockMenuItem(): BlockMenuItem | null {
@@ -98,7 +128,7 @@ export function findBlockMenuItem(): BlockMenuItem | null {
   }
   return {
     element,
-    state: unblockKeyWordPattern.test(normalizedText(element))
+    state: unblockKeyWordPattern.test(menuItemLabel(element))
       ? "blocked"
       : "notBlocked",
   };
@@ -109,10 +139,8 @@ export const findReportMenuItem = (): HTMLElement | null =>
     findMenuItem(reportKeyWordPattern);
 
 /** メニューに「フォロー解除」があればフォロー中 */
-export function isFollowingInOpenMenu(): boolean {
-  const menu = findOpenMenu();
-  return menu !== null && unfollowKeyWordPattern.test(normalizedText(menu));
-}
+export const isFollowingInOpenMenu = (): boolean =>
+  findMenuItem(unfollowKeyWordPattern) !== null;
 
 /** 確認ダイアログでブロック（解除）を確定するボタン */
 export function findConfirmButton(state: BlockState): HTMLElement | null {
@@ -160,10 +188,15 @@ export async function setBlockStateFromMenu(
     return success("unchanged");
   }
 
-  click(item.element);
-  const confirm = await waitFor(() => findConfirmButton(item.state), 2000);
-  if (confirm) {
-    click(confirm);
+  const confirmed = await withHiddenOverlays(async () => {
+    click(item.element);
+    const confirm = await waitFor(() => findConfirmButton(item.state), 2000);
+    if (confirm) {
+      click(confirm);
+    }
+    return confirm !== null;
+  });
+  if (confirmed) {
     return success("changed");
   }
   // 新UIのブロック解除は確認画面を出さずにすぐ切り替わる。メニューを開き直して確かめる

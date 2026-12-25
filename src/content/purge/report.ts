@@ -1,6 +1,6 @@
 // 報告画面の操作。
 // 報告画面は「理由の選択 → 次へ → 完了」だが、理由の並び順は投稿によって変わり、
-// 連続して報告すると「次へ」を押しても画面が進まない（レート制限）。
+// 連続して報告すると、旧UIは「次へ」を押しても画面が進まず、新UIは「エラー」と出て「OK」で閉じるしかなくなる（レート制限）。
 // 手順を決め打ちにせず、いま表示されている画面を見てやることを決める。
 import { sleep } from "../../lib/lib.ts";
 import { failure, Result, success } from "../../lib/result.ts";
@@ -10,11 +10,13 @@ import {
   dialogSelector,
   nextButtonKeyWordPattern,
   nextButtonSelector,
+  reportErrorCloseKeyWordPattern,
+  reportErrorSelector,
   reportReasonSelector,
   spamKeyWordPattern,
 } from "../consts.ts";
 import { click, isDisabled, isShown, normalizedText, waitFor } from "../lib.ts";
-import { removeNotification, showNotification } from "../notification.ts";
+import { showCountdown } from "../notification.ts";
 import { ReportError } from "./errors.ts";
 
 export type ReportScreen =
@@ -23,14 +25,20 @@ export type ReportScreen =
     readonly options: readonly HTMLElement[];
   }
   | { readonly kind: "Completed"; readonly button: HTMLElement }
+  /** 受け付けられなかった（新UI）。button を押すと報告画面が閉じる */
+  | { readonly kind: "Rejected"; readonly button: HTMLElement }
   | { readonly kind: "Other" };
 
 const rateLimitWaitSeconds = 10;
-const maxRateLimitRetries = 6;
+export const maxRateLimitRetries = 6;
 const reportTimeoutMs = 3 * 60 * 1000;
 
-function findDialogButton(pattern: RegExp): HTMLElement | null {
-  for (const dialog of document.querySelectorAll(dialogSelector)) {
+function findDialogButton(
+  pattern: RegExp,
+  isTarget: (dialog: Element) => boolean = () => true,
+): HTMLElement | null {
+  const dialogs = Array.from(document.querySelectorAll(dialogSelector));
+  for (const dialog of dialogs.filter(isTarget)) {
     const button = Array.from(dialog.querySelectorAll<HTMLElement>("button"))
       .find((b) => isShown(b) && pattern.test(normalizedText(b)));
     if (button) {
@@ -56,8 +64,15 @@ export function detectReportScreen(): ReportScreen {
   const options = Array.from(
     document.querySelectorAll<HTMLElement>(reportReasonSelector),
   ).filter(isShown);
-  return options.length > 0
-    ? { kind: "ChooseReason", options }
+  if (options.length > 0) {
+    return { kind: "ChooseReason", options };
+  }
+  const closeError = findDialogButton(
+    reportErrorCloseKeyWordPattern,
+    (dialog) => dialog.querySelector(reportErrorSelector) !== null,
+  );
+  return closeError
+    ? { kind: "Rejected", button: closeError }
     : { kind: "Other" };
 }
 
@@ -76,15 +91,14 @@ export function pickSpamOption(
 const optionTexts = (options: readonly HTMLElement[]): string[] =>
   options.map((option) => normalizedText(option).slice(0, 20));
 
-async function waitRateLimit(): Promise<void> {
+export async function waitRateLimit(): Promise<void> {
   console.warn(
     `Rate limited. Waiting ${rateLimitWaitSeconds} seconds before retry...`,
   );
-  for (let sec = rateLimitWaitSeconds; sec > 0; sec--) {
-    showNotification(`レート制限待機中... ${sec}秒後にリトライします`, "warn");
-    await sleep(1000);
-  }
-  removeNotification();
+  await showCountdown(
+    rateLimitWaitSeconds,
+    (sec) => `レート制限待機中... ${sec}秒後にリトライします`,
+  );
 }
 
 /** 報告画面が開くのを待つ */
@@ -103,6 +117,11 @@ export async function submitSpamReport(): Promise<Result<null, ReportError>> {
     if (screen.kind === "Completed") {
       click(screen.button);
       return success(null);
+    }
+
+    if (screen.kind === "Rejected") {
+      click(screen.button);
+      return failure({ kind: "ReportRejected" });
     }
 
     if (screen.kind === "Other") {

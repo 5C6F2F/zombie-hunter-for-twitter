@@ -77,8 +77,9 @@ function dispatchPointer(element: Element, type: string): void {
 }
 
 /**
- * メニューなどを開くボタンを押す。
- * 旧UIは click で、新UI（Base UI）は mousedown で開く可能性があるため、押し下げで開いたら click は送らない。
+ * メニューなどを開くボタンを押して、離す。
+ * 旧UIは click で、新UI（Base UI）は mousedown で開く。押し下げで開いたときに click まで送ると閉じるおそれがあるので送らない。
+ * 新UIは、離すまで（pointerup が届くまで）メニューの項目へのクリックを無視するので、開いた後も必ず離す。
  */
 export async function press(
   element: Element,
@@ -87,10 +88,13 @@ export async function press(
   dispatchPointer(element, "pointerdown");
   dispatchPointer(element, "mousedown");
   await sleep(100);
-  if (isOpened()) {
-    return;
-  }
+  const openedByPress = isOpened();
   dispatchPointer(element, "pointerup");
   dispatchPointer(element, "mouseup");
-  click(element);
+  if (!openedByPress) {
+    click(element);
+    return;
+  }
+  // 離した直後のクリックも、押したときのものとみなされて無視される
+  await sleep(50);
 }

@@ -7,6 +7,8 @@ export type ReportError =
   | { readonly kind: "ReportDialogNotOpened" }
   | { readonly kind: "SpamOptionNotFound"; readonly options: readonly string[] }
   | { readonly kind: "NextButtonNotFound" }
+  /** 報告画面がエラーになった（新UI）。待ってからやり直し、続くようなら RateLimited とみなす */
+  | { readonly kind: "ReportRejected" }
   | { readonly kind: "RateLimited" }
   | { readonly kind: "ReportNotCompleted" };
 
@@ -16,6 +18,13 @@ export type PurgeError = FindPostError | ReportError;
 export const isRetryable = (error: PurgeError): boolean =>
   error.kind === "Menu" || error.kind === "ReportMenuItemNotFound" ||
   error.kind === "ReportDialogNotOpened";
+
+/**
+ * その人だけの事情かもしれない失敗。一括通報では飛ばして次の人へ進む。
+ * それ以外（報告の制限・選択肢の変化など）は全員に起きるので、一括通報を止める。
+ */
+export const isSkippable = (error: PurgeError): boolean =>
+  error.kind === "PostNotFound" || isRetryable(error);
 
 const menuErrorMessages: Readonly<Record<MenuError, string>> = {
   MenuButtonNotFound: "ポストのメニューボタンが見つかりません",
@@ -54,6 +63,8 @@ export function describePurgeError(error: PurgeError): string {
       }）`;
     case "NextButtonNotFound":
       return "報告画面の「次へ」ボタンが見つかりません";
+    case "ReportRejected":
+      return "報告が受け付けられませんでした";
     case "RateLimited":
       return "報告が制限されています。時間をおいて再度お試しください";
     case "ReportNotCompleted":

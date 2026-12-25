@@ -1,3 +1,4 @@
+import { sleep } from "../lib/lib.ts";
 import { notificationId } from "./consts.ts";
 
 export type NotificationLevel = "info" | "warn" | "error";
@@ -35,6 +36,18 @@ export function showNotification(
   notification.style.whiteSpace = "pre-wrap";
 
   document.body.appendChild(notification);
+}
+
+/** 残り秒数を表示しながら待つ */
+export async function showCountdown(
+  seconds: number,
+  describe: (remaining: number) => string,
+): Promise<void> {
+  for (let remaining = seconds; remaining > 0; remaining--) {
+    showNotification(describe(remaining), "warn");
+    await sleep(1000);
+  }
+  removeNotification();
 }
 
 export function removeNotification(): void {

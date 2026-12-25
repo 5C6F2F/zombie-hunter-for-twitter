@@ -2,6 +2,7 @@ import { allPurgeStartURL } from "../../lib/consts.ts";
 import {
   fetchAllPurgeRunning,
   saveAllPurgeRunning,
+  startAllPurge,
 } from "../../storage/allPurgeStorage.ts";
 import { fetchZombiesFromStorage } from "../../storage/zombieStorage.ts";
 import { allPurgeButtonId, allPurgeStopButtonId } from "../consts.ts";
@@ -22,7 +23,7 @@ export function allPurgeListener() {
       return;
     }
 
-    await saveAllPurgeRunning(true);
+    await startAllPurge();
     await chrome.tabs.create({ url: allPurgeStartURL });
   });
 

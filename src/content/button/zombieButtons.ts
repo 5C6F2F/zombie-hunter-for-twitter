@@ -1,12 +1,11 @@
 import { sleep } from "../../lib/lib.ts";
 import { ColorMode, Settings } from "../../lib/settings.ts";
 import { ZombiesMap } from "../../lib/zombiesMap.ts";
-import { saveZombiesToStorage } from "../../storage/zombieStorage.ts";
 import {
-  hideButtonClassName,
-  iconResourcePath,
-  removeMaskStyle,
-} from "../consts.ts";
+  addZombieToStorage,
+  removeZombieFromStorage,
+} from "../../storage/zombieStorage.ts";
+import { hideButtonClassName, iconResourcePath } from "../consts.ts";
 import { hideZombies } from "../hideZombies.ts";
 import { click, waitFor } from "../lib.ts";
 import {
@@ -19,6 +18,7 @@ import {
 } from "../menu.ts";
 import { describeBlockError } from "../purge/errors.ts";
 import { showNotification } from "../notification.ts";
+import { withHiddenMenu } from "../overlay.ts";
 import {
   findMenuButton,
   findPosts,
@@ -29,6 +29,33 @@ import {
 import { showUserPosts } from "../restore/restoreUser.ts";
 
 const iconPath = chrome.runtime.getURL(iconResourcePath);
+
+/**
+ * 渡した処理を1つずつ順番に実行する関数を作る。
+ * 同じ対象の処理が終わるまでは、その対象を受け付けない（ダブルクリックで2回処理しないため）。
+ */
+function createSerialRunner<Target>(): (
+  target: Target,
+  task: () => Promise<void>,
+) => void {
+  const pending = new Set<Target>();
+  let last: Promise<void> = Promise.resolve();
+  return (target, task) => {
+    if (pending.has(target)) {
+      return;
+    }
+    pending.add(target);
+    last = last.then(task).catch((error: unknown) => {
+      console.error("[Zombie Hunter for Twitter]", error);
+      showNotification(`処理に失敗しました: ${String(error)}`, "error");
+    }).finally(() => {
+      pending.delete(target);
+    });
+  };
+}
+
+// メニューと確認画面は同時に1人分しか操作できないので、続けて押されたら前の人が終わるのを待つ
+const runInOrder = createSerialRunner<HTMLElement>();
 
 export function addZombieButtons(zombies: ZombiesMap, settings: Settings) {
   for (const post of findPosts()) {
@@ -66,6 +93,8 @@ function createButton(
   hideButton.src = iconPath;
   hideButton.className = hideButtonClassName;
   hideButton.title = "非表示";
+  // 新UIは、ボタンではない場所を押すとポストを開く準備（通信）を始める
+  hideButton.setAttribute("role", "button");
   setEventListener(hideButton, zombies, post, settings);
   return hideButton;
 }
@@ -129,10 +158,10 @@ function setEventListener(
     button.style.background = "none";
   });
 
-  button.addEventListener("click", async (event) => {
+  button.addEventListener("click", (event) => {
     event.preventDefault();
     event.stopPropagation();
-    await hideAndBlock(zombies, post);
+    runInOrder(post, () => withHiddenMenu(() => hideAndBlock(zombies, post)));
   });
 }
 
@@ -146,8 +175,9 @@ async function hideAndBlock(zombies: ZombiesMap, post: HTMLElement) {
 
   // フォロー中の人をブロックするとzombiesに追加する前にリロードされてしまうので、
   // 事前に追加したうえでキャンセルした際に削除する。
+  // zombiesにだけある人はポップアップで削除されたとみなされるので、保存を終えてから追加する。
+  await addZombieToStorage(zombie);
   zombies.add(zombie);
-  await saveZombiesToStorage(zombies.values());
 
   const opened = await openPostMenu(post);
   if (!opened.isSuccess) {
@@ -161,26 +191,24 @@ async function hideAndBlock(zombies: ZombiesMap, post: HTMLElement) {
     return;
   }
 
-  // フォロー中のユーザーかつ、ブロックをキャンセルした場合、
-  // 誤クリックだと判定しリストから削除、ツイートを再表示。
-  if (isFollowingInOpenMenu() && (await cancelToBlockFollowingUser())) {
-    zombies.remove(zombie.id);
-    await saveZombiesToStorage(zombies.values());
-    showUserPosts(zombie.id);
-    await closeMenu(opened.value);
-    return;
+  if (isFollowingInOpenMenu()) {
+    switch (await askToBlockFollowingUser()) {
+      case "Confirmed":
+        hideZombies(zombies);
+        return;
+      case "Cancelled":
+        // 誤クリックだと判定しリストから削除、ツイートを再表示。
+        zombies.remove(zombie.id);
+        await removeZombieFromStorage(zombie.id);
+        showUserPosts(zombie.id);
+        await closeMenu(opened.value);
+        return;
+      case "NotShown":
+        break;
+    }
   }
 
-  // ブロック確認画面とその周りのマスクを非表示（旧UI）
-  // jsで削除すると間に合わず、画面が点滅するので追加のスタイルを適用する。
-  const styleElement = document.createElement("style");
-  styleElement.textContent = removeMaskStyle;
-  document.head.appendChild(styleElement);
-
   const result = await setBlockStateFromMenu(opened.value, "blocked");
-
-  // ブロック確認ダイアログとマスクのスタイルは元に戻しておく。
-  styleElement.remove();
 
   if (!result.isSuccess) {
     showNotification(
@@ -195,21 +223,43 @@ async function hideAndBlock(zombies: ZombiesMap, post: HTMLElement) {
 }
 
 /** フォロー中の人はブロックの確認画面を出し、ユーザー自身に選んでもらう */
-async function cancelToBlockFollowingUser(): Promise<boolean> {
+async function askToBlockFollowingUser(): Promise<
+  "Confirmed" | "Cancelled" | "NotShown"
+> {
   const blockItem = await waitFor(findBlockMenuItem, 1000);
   if (!blockItem || blockItem.state === "blocked") {
-    return false;
+    return "NotShown";
   }
   click(blockItem.element);
 
-  // ブロックを確定したら返る前にリロードされてしまう。
-  // 確認画面が出て、それが消えたらキャンセルしたとしてtrueを返す。
   const shown = await waitFor(() => findConfirmButton("notBlocked"), 2000);
   if (!shown) {
-    return false;
+    return "NotShown";
   }
-  while (findConfirmButton("notBlocked")) {
-    await sleep(50);
+  return await waitForConfirmClosed() ? "Confirmed" : "Cancelled";
+}
+
+/**
+ * 確認画面が消えるまで待ち、「ブロック」が押されていたら true を返す。
+ * 旧UIは確定するとリロードされるが、新UIはされないので、消えただけではキャンセルとみなせない。
+ */
+async function waitForConfirmClosed(): Promise<boolean> {
+  let confirmed = false;
+  const onClick = ({ target }: MouseEvent): void => {
+    if (
+      target instanceof Node &&
+      findConfirmButton("notBlocked")?.contains(target)
+    ) {
+      confirmed = true;
+    }
+  };
+  document.addEventListener("click", onClick, { capture: true });
+  try {
+    while (findConfirmButton("notBlocked")) {
+      await sleep(50);
+    }
+    return confirmed;
+  } finally {
+    document.removeEventListener("click", onClick, { capture: true });
   }
-  return true;
 }
