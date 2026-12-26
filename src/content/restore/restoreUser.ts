@@ -1,15 +1,18 @@
 import { ZombiesMap } from "../../lib/zombiesMap.ts";
 import { fetchZombiesFromStorage } from "../../storage/zombieStorage.ts";
-import { findPosts, getPostCell, getPostUserId } from "../post.ts";
+import { findPosts, getPostUserId } from "../post.ts";
+import { showPost } from "../postVisibility.ts";
 
 // 小文字にそろえたID
 const restoreIds = new Set<string>();
 
 export async function restoreUsers(zombies: ZombiesMap) {
+  // 読み込みを待つ間に追加された人を「削除された」と取り違えないよう、先に控えておく
+  const knownIds = [...zombies.ids()];
   const fetchedZombies = await fetchZombiesFromStorage();
   const newZombies = new ZombiesMap(fetchedZombies);
   extractReAddedZombies(zombies, newZombies);
-  extractRestore(zombies, newZombies);
+  extractRestore(knownIds, zombies, newZombies);
   enVisible();
 }
 
@@ -22,9 +25,13 @@ function extractReAddedZombies(zombies: ZombiesMap, newZombies: ZombiesMap) {
   }
 }
 
-function extractRestore(zombies: ZombiesMap, newZombies: ZombiesMap) {
+function extractRestore(
+  knownIds: readonly string[],
+  zombies: ZombiesMap,
+  newZombies: ZombiesMap,
+) {
   // もともとzombiesにはあったが、ポップアップで削除されてnewZombiesにはないものは復活とされる
-  for (const zombieId of [...zombies.ids()]) {
+  for (const zombieId of knownIds) {
     if (!newZombies.has(zombieId)) {
       restoreIds.add(zombieId.toLowerCase());
       zombies.remove(zombieId);
@@ -39,7 +46,7 @@ function enVisible() {
   for (const post of findPosts()) {
     const id = getPostUserId(post);
     if (id && restoreIds.has(id.toLowerCase())) {
-      getPostCell(post).style.display = "";
+      showPost(post);
     }
   }
 }
@@ -49,7 +56,7 @@ export function showUserPosts(id: string) {
   for (const post of findPosts()) {
     const postUserId = getPostUserId(post);
     if (postUserId && postUserId.toLowerCase() === id.toLowerCase()) {
-      getPostCell(post).style.display = "";
+      showPost(post);
     }
   }
 }

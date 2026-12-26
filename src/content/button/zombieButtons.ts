@@ -1,36 +1,16 @@
-import { sleep } from "../../lib/lib.ts";
 import { ColorMode, Settings } from "../../lib/settings.ts";
-import { ZombiesMap } from "../../lib/zombiesMap.ts";
-import { saveZombiesToStorage } from "../../storage/zombieStorage.ts";
-import {
-  hideButtonClassName,
-  iconResourcePath,
-  removeMaskStyle,
-} from "../consts.ts";
-import { hideZombies } from "../hideZombies.ts";
-import { click, waitFor } from "../lib.ts";
-import {
-  closeMenu,
-  findBlockMenuItem,
-  findConfirmButton,
-  isFollowingInOpenMenu,
-  openPostMenu,
-  setBlockStateFromMenu,
-} from "../menu.ts";
-import { describeBlockError } from "../purge/errors.ts";
-import { showNotification } from "../notification.ts";
+import { hideButtonClassName, iconResourcePath } from "../consts.ts";
 import {
   findMenuButton,
   findPosts,
   getPostAuthor,
-  getUserFromPost,
   isLegacyMenuButton,
 } from "../post.ts";
-import { showUserPosts } from "../restore/restoreUser.ts";
 
 const iconPath = chrome.runtime.getURL(iconResourcePath);
 
-export function addZombieButtons(zombies: ZombiesMap, settings: Settings) {
+/** 押したときの処理は pointer.ts にある */
+export function addZombieButtons(settings: Settings) {
   for (const post of findPosts()) {
     if (post.getElementsByClassName(hideButtonClassName).length > 0) {
       continue;
@@ -42,7 +22,7 @@ export function addZombieButtons(zombies: ZombiesMap, settings: Settings) {
       continue;
     }
 
-    const hideButton = createButton(zombies, post, settings);
+    const hideButton = createButton(settings);
 
     if (isLegacyMenuButton(menuButton)) {
       // hideButtonがabsoluteなので親のhideButtonDomはrelativeに。
@@ -57,16 +37,14 @@ export function addZombieButtons(zombies: ZombiesMap, settings: Settings) {
   }
 }
 
-function createButton(
-  zombies: ZombiesMap,
-  post: HTMLElement,
-  settings: Settings,
-): HTMLImageElement {
+function createButton(settings: Settings): HTMLImageElement {
   const hideButton = document.createElement("img");
   hideButton.src = iconPath;
   hideButton.className = hideButtonClassName;
   hideButton.title = "非表示";
-  setEventListener(hideButton, zombies, post, settings);
+  // 新UIは、ボタンではない場所を押すとポストを開く準備（通信）を始める
+  hideButton.setAttribute("role", "button");
+  setEventListener(hideButton, settings);
   return hideButton;
 }
 
@@ -110,12 +88,7 @@ function setInlineStyle(button: HTMLImageElement) {
   button.style.opacity = "0.60";
 }
 
-function setEventListener(
-  button: HTMLImageElement,
-  zombies: ZombiesMap,
-  post: HTMLElement,
-  settings: Settings,
-) {
+function setEventListener(button: HTMLImageElement, settings: Settings) {
   button.addEventListener("mouseover", () => {
     if (settings.getColorMode === ColorMode.Light) {
       button.style.backgroundColor = "#fcdcde";
@@ -128,88 +101,4 @@ function setEventListener(
   button.addEventListener("mouseleave", () => {
     button.style.background = "none";
   });
-
-  button.addEventListener("click", async (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    await hideAndBlock(zombies, post);
-  });
-}
-
-async function hideAndBlock(zombies: ZombiesMap, post: HTMLElement) {
-  const zombie = getUserFromPost(post);
-
-  if (!zombie) {
-    showNotification("ポストの情報を取得できませんでした", "error");
-    return;
-  }
-
-  // フォロー中の人をブロックするとzombiesに追加する前にリロードされてしまうので、
-  // 事前に追加したうえでキャンセルした際に削除する。
-  zombies.add(zombie);
-  await saveZombiesToStorage(zombies.values());
-
-  const opened = await openPostMenu(post);
-  if (!opened.isSuccess) {
-    showNotification(
-      `リストに追加しましたが、ブロックできませんでした: ${
-        describeBlockError(opened.error)
-      }`,
-      "error",
-    );
-    hideZombies(zombies);
-    return;
-  }
-
-  // フォロー中のユーザーかつ、ブロックをキャンセルした場合、
-  // 誤クリックだと判定しリストから削除、ツイートを再表示。
-  if (isFollowingInOpenMenu() && (await cancelToBlockFollowingUser())) {
-    zombies.remove(zombie.id);
-    await saveZombiesToStorage(zombies.values());
-    showUserPosts(zombie.id);
-    await closeMenu(opened.value);
-    return;
-  }
-
-  // ブロック確認画面とその周りのマスクを非表示（旧UI）
-  // jsで削除すると間に合わず、画面が点滅するので追加のスタイルを適用する。
-  const styleElement = document.createElement("style");
-  styleElement.textContent = removeMaskStyle;
-  document.head.appendChild(styleElement);
-
-  const result = await setBlockStateFromMenu(opened.value, "blocked");
-
-  // ブロック確認ダイアログとマスクのスタイルは元に戻しておく。
-  styleElement.remove();
-
-  if (!result.isSuccess) {
-    showNotification(
-      `リストに追加しましたが、ブロックできませんでした: ${
-        describeBlockError(result.error)
-      }`,
-      "error",
-    );
-  }
-
-  hideZombies(zombies);
-}
-
-/** フォロー中の人はブロックの確認画面を出し、ユーザー自身に選んでもらう */
-async function cancelToBlockFollowingUser(): Promise<boolean> {
-  const blockItem = await waitFor(findBlockMenuItem, 1000);
-  if (!blockItem || blockItem.state === "blocked") {
-    return false;
-  }
-  click(blockItem.element);
-
-  // ブロックを確定したら返る前にリロードされてしまう。
-  // 確認画面が出て、それが消えたらキャンセルしたとしてtrueを返す。
-  const shown = await waitFor(() => findConfirmButton("notBlocked"), 2000);
-  if (!shown) {
-    return false;
-  }
-  while (findConfirmButton("notBlocked")) {
-    await sleep(50);
-  }
-  return true;
 }

@@ -20,9 +20,14 @@ export type PostAuthor = {
   readonly url: string | null;
 };
 
-type StatusPath = { readonly handle: string; readonly path: string };
+type StatusPath = {
+  readonly handle: string;
+  readonly statusId: string;
+  readonly path: string;
+};
 
-const statusPathPattern = /^\/([A-Za-z0-9_]+)\/status\/(\d+)\/?$/;
+// 末尾に /photo/1 などが付いていてもよい。編集されたポストでは、時刻のリンクが /history になる
+const statusPathPattern = /^\/([A-Za-z0-9_]+)\/status\/(\d+)(?=\/|$)/;
 const profilePathPattern = /^\/([A-Za-z0-9_]+)\/?$/;
 const handleTextPattern = /^@[A-Za-z0-9_]+$/;
 
@@ -32,8 +37,14 @@ export const sameUserId = (a: string, b: string): boolean =>
 
 function parseStatusPath(path: string | null | undefined): StatusPath | null {
   const match = path?.match(statusPathPattern);
-  return match?.[1] ? { handle: match[1], path: match[0] } : null;
+  return match?.[1] && match[2]
+    ? { handle: match[1], statusId: match[2], path: match[0] }
+    : null;
 }
+
+/** ポストの URL のパスからポスト番号を取り出す */
+export const parseStatusId = (path: string): string | null =>
+  parseStatusPath(path)?.statusId ?? null;
 
 function parseProfilePath(path: string | null | undefined): string | null {
   return path?.match(profilePathPattern)?.[1] ?? null;
@@ -94,16 +105,23 @@ function ownElements<T extends Element>(
   );
 }
 
-/** 旧UI: User-Name の中の "@ID" の span */
+/**
+ * 旧UI: User-Name の中の "@ID"。
+ * 表示名も "@…" の形にしている人がいるので、リンク先と一致するものを使う。
+ * リンクになっていなければ、"@ID" は表示名の後に並ぶので最後のものを使う。
+ */
 function findLegacyHandle(post: HTMLElement): string | null {
   const userName = ownElements(post, userNameIdSelector)[0];
   if (!userName) {
     return null;
   }
-  const handle = Array.from(userName.querySelectorAll("span"))
+  const links = Array.from(
+    userName.querySelectorAll<HTMLAnchorElement>("a[href]"),
+  );
+  const handleTexts = Array.from(userName.querySelectorAll("span"))
     .map((span) => span.textContent?.trim() ?? "")
-    .find((text) => handleTextPattern.test(text));
-  return handle ? handle.slice(1) : null;
+    .filter((text) => handleTextPattern.test(text));
+  return findHandleFromLinks(links) ?? handleTexts.at(-1)?.slice(1) ?? null;
 }
 
 /**
@@ -200,6 +218,27 @@ export function getPostCell(post: HTMLElement): HTMLElement {
   ];
   return candidates.find((cell) => cell && findPosts(cell).length === 1) ??
     post;
+}
+
+/**
+ * ポスト番号で探す。ユーザーIDは後から変えられるが、番号は変わらない。
+ * 本文中のリンクと区別するため、投稿者自身の URL になっているものだけを見る。
+ */
+export function findPostByStatusId(statusId: string): HTMLElement | null {
+  return findPosts().find((post) => {
+    const listStatus = parseStatusPath(post.dataset.href);
+    if (listStatus) {
+      return listStatus.statusId === statusId;
+    }
+    const author = getPostAuthor(post);
+    return ownElements<HTMLAnchorElement>(post, "a[href]").some((link) => {
+      const status = parseStatusPath(linkPath(link));
+      // 新UIは投稿者のIDが分からないとき /i/status/{番号} にする
+      return status?.statusId === statusId &&
+        (status.handle === "i" ||
+          (author !== null && sameUserId(author.id, `@${status.handle}`)));
+    });
+  }) ?? null;
 }
 
 export function findPostsByUserId(id: string): HTMLElement[] {

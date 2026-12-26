@@ -1,4 +1,7 @@
-import { allPurgeRunningKeyForStorage } from "./consts.ts";
+import {
+  allPurgeRunningKeyForStorage,
+  allPurgeTabIdKeyForStorage,
+} from "./consts.ts";
 
 /**
  * 一括通報の実行中フラグ。
@@ -11,4 +14,15 @@ export async function fetchAllPurgeRunning(): Promise<boolean> {
 
 export async function saveAllPurgeRunning(running: boolean): Promise<void> {
   await chrome.storage.local.set({ [allPurgeRunningKeyForStorage]: running });
+}
+
+/** 一括通報を最後に進めていたタブの番号。タブが閉じられても残っている */
+export async function fetchAllPurgeTabId(): Promise<number | null> {
+  const result = await chrome.storage.local.get(allPurgeTabIdKeyForStorage);
+  const id: unknown = result[allPurgeTabIdKeyForStorage];
+  return typeof id === "number" ? id : null;
+}
+
+export async function saveAllPurgeTabId(id: number): Promise<void> {
+  await chrome.storage.local.set({ [allPurgeTabIdKeyForStorage]: id });
 }

@@ -10,6 +10,9 @@ export const colorModeSettingKeyForStorage = "colorModeSettingsKey";
 // 一括通報の実行中フラグをストレージに保存する際のキー
 export const allPurgeRunningKeyForStorage = "allPurgeRunningKey";
 
+// 一括通報を進めているタブの番号をストレージに保存する際のキー
+export const allPurgeTabIdKeyForStorage = "allPurgeTabIdKey";
+
 // 名前が記号のみだったりしたときに使う
 // 名前の文字数制限は50文字なのでreplaceの処理は必要なし
 export const noName =
